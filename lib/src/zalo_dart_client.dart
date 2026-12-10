@@ -357,6 +357,34 @@ class ZaloDartClient {
     return waiter.future.timeout(timeout);
   }
 
+  Completer<ZaloOldUserMessages>? _oldUserMessagesWaiter;
+
+  /// Asks the realtime socket for 1-1 messages across every user thread that
+  /// arrived after [lastMessageId] (cmd 510, as Zalo Web does after a
+  /// reconnect), oldest first, one page per call. The page is not filtered by
+  /// thread, so callers pick the messages of the user they show. Throws a
+  /// [TimeoutException] when no reply arrives, or a [StateError] when the
+  /// socket is not up yet.
+  Future<ZaloOldUserMessages> fetchOldUserMessages({
+    String? lastMessageId,
+    Duration timeout = const Duration(seconds: 10),
+  }) {
+    if (_listenerSocket == null || _cipherKey == null) {
+      throw StateError('realtime socket is not ready');
+    }
+    final previous = _oldUserMessagesWaiter;
+    if (previous != null && !previous.isCompleted) {
+      return previous.future.timeout(timeout);
+    }
+    final waiter = Completer<ZaloOldUserMessages>();
+    _oldUserMessagesWaiter = waiter;
+    requestOldMessages(
+      threadType: ZaloThreadType.user,
+      lastMessageId: lastMessageId,
+    );
+    return waiter.future.timeout(timeout);
+  }
+
   Future<ZaloSendResult> sendMessage({
     required String content,
     required String threadId,
@@ -985,6 +1013,33 @@ class ZaloDartClient {
         );
         for (final item in groupMsgs) {
           _messageController?.add(ZaloMessage.fromGroup(uid, _asMap(item)));
+        }
+        return;
+      }
+
+      if (frame.cmd == 510 && frame.subCmd == 1) {
+        final payload = await _tryDecodeRealtimeEvent(parsed);
+        final dataMap = payload == null
+            ? const <String, dynamic>{}
+            : _unwrapRealtimeData(payload);
+        final msgs = _asDynamicList(dataMap['msgs']);
+        zaloLog(
+          'Received old user messages',
+          name: _logName,
+          data: {'count': msgs.length, 'keys': dataMap.keys.toList()},
+        );
+        final waiter = _oldUserMessagesWaiter;
+        _oldUserMessagesWaiter = null;
+        if (waiter != null && !waiter.isCompleted) {
+          waiter.complete(
+            ZaloOldUserMessages(
+              messages: [
+                for (final item in msgs)
+                  ZaloMessage.fromUser(uid, _asMap(item)),
+              ],
+              hasMore: _asInt(dataMap['more']) == 1,
+            ),
+          );
         }
         return;
       }
