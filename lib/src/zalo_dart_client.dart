@@ -55,8 +55,9 @@ class ZaloDartClient {
 
   static const _apiType = 30;
   // zpw_ver: phải khớp API version hiện hành của Zalo Web. Bump 671 -> 685 theo
-  // zca-js PR #327 — version cũ bị server từ chối gây lỗi session/đăng nhập.
-  static const _apiVersion = 685;
+  // zca-js PR #327, rồi 685 -> 695 theo zca-js DEFAULT_API_VERSION (v2.4.0+,
+  // commit 1e1c503) — version cũ bị server từ chối gây lỗi session/đăng nhập.
+  static const _apiVersion = 695;
   static const _language = 'vi';
   static const _computerName = 'Web';
   static const _chatOrigin = 'https://chat.zalo.me';

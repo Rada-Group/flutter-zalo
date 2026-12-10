@@ -48,7 +48,36 @@ ZaloConnectionSnapshot _snapshot() => ZaloConnectionSnapshot(
       ),
     );
 
+/// Adapter that records the query of every request, then answers 200 `{}`.
+class _CaptureAdapter extends _StatusAdapter {
+  _CaptureAdapter() : super(200);
+  final List<Map<String, dynamic>> queries = [];
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions o,
+    Stream<Uint8List>? s,
+    Future<void>? c,
+  ) {
+    queries.add(Map<String, dynamic>.from(o.uri.queryParameters));
+    return super.fetch(o, s, c);
+  }
+}
+
 void main() {
+  test('requests carry zpw_ver=695', () async {
+    final adapter = _CaptureAdapter();
+    final dio = Dio(BaseOptions(validateStatus: (_) => true))
+      ..httpClientAdapter = adapter;
+    final client = ZaloDartClient.fromSnapshot(_snapshot(), client: dio);
+
+    try {
+      await client.fetchGroupInfoBatch(['123']);
+    } catch (_) {}
+
+    expect(adapter.queries, isNotEmpty);
+    expect(adapter.queries.first['zpw_ver'], '695');
+  });
+
   test(
     'HTTP 401 on fetchGroupInfoBatch does NOT invalidate the session',
     () async {
