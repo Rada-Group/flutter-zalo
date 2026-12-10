@@ -58,11 +58,19 @@ class ZaloQrLoginService {
   static const _loginPageUrl =
       'https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F';
   static const _continueChat = 'https://chat.zalo.me/';
-  // Bootstrap + QR generate dùng continue=zalo.me/pc giống hệt zca-js / các
-  // reference đang chạy được. Trước đây ta dùng chat.zalo.me cho cả bootstrap
-  // và Zalo phục vụ luồng QR "đa lớp" (enabledMultiLayer) khiến confirm trả
-  // "Mã đăng nhập không hợp lệ". Scan + confirm vẫn giữ continue=chat.zalo.me.
-  static const _continuePc = 'https://zalo.me/pc';
+  // Bootstrap, generate, scan và confirm đều dùng continue=chat.zalo.me, khớp
+  // zca-js 1a718e1 (24/11/2026). Lịch sử: commit 8c713e4 từng lùi về
+  // continue=zalo.me/pc vì khi chỉ đổi URL sang chat.zalo.me, Zalo phục vụ luồng
+  // QR "đa lớp" (enabledMultiLayer) và confirm trả "Mã đăng nhập không hợp lệ".
+  // zca-js 1a718e1 xử lý luồng đó bằng bộ thay đổi đi cùng nhau, nay đã port đủ:
+  //  - generate gửi cliGenQR=0 (dùng ảnh QR của server);
+  //  - bỏ bước verify-client;
+  //  - waiting-scan trả data.status 4 = cần quét lần 2 với code/token/image MỚI
+  //    (hiện QR mới, poll tiếp và confirm bằng code mới), 5 = thất bại;
+  //  - HTTP 502/504 khi poll coi như error_code 8 (tiếp tục chờ);
+  //  - waiting-confirm bỏ gToken/gAction, có thể trả data.url cho checksession.
+  // Chưa kiểm chứng trên thiết bị thật; nếu confirm lại lỗi "Mã đăng nhập không
+  // hợp lệ" thì xem lại các bước trên trước khi đổi continue.
   static const _checkSessionUrl =
       'https://id.zalo.me/account/checksession'
       '?continue=https%3A%2F%2Fchat.zalo.me%2Findex.html';
@@ -112,7 +120,7 @@ class ZaloQrLoginService {
     );
     yield const ZaloQrLoginEvent.generating();
 
-    final expiresAt = DateTime.now().add(_qrExpiresAfter);
+    final initialExpiresAt = DateTime.now().add(_qrExpiresAfter);
     final version = await _loadLoginVersion(cancelToken: cancelToken);
     zaloLog('Loaded login version', name: _logName, data: {'v': version});
     // The login-page load (re)sets the `__zi` device cookie; persist it now so
@@ -121,17 +129,10 @@ class ZaloQrLoginService {
 
     await _postForm(
       'https://id.zalo.me/account/logininfo',
-      body: {'continue': _continuePc, 'v': version},
+      body: {'continue': _continueChat, 'v': version},
       cancelToken: cancelToken,
     );
     zaloLog('Completed logininfo bootstrap', name: _logName);
-
-    await _postForm(
-      'https://id.zalo.me/account/verify-client',
-      body: {'type': 'device', 'continue': _continuePc, 'v': version},
-      cancelToken: cancelToken,
-    );
-    zaloLog('Completed verify-client bootstrap', name: _logName);
 
     final generated = await _generateQr(
       version: version,
@@ -151,12 +152,39 @@ class ZaloQrLoginService {
       qrCode: generated.code,
     );
 
-    final scannedProfile = await _waitForScan(
-      version: version,
-      code: generated.code,
-      expiresAt: expiresAt,
-      cancelToken: cancelToken,
-    );
+    var currentCode = generated.code;
+    var expiresAt = initialExpiresAt;
+    ZaloProfile scannedProfile;
+    while (true) {
+      final scan = await _waitForScan(
+        version: version,
+        code: currentCode,
+        expiresAt: expiresAt,
+        cancelToken: cancelToken,
+      );
+      final secondScan = scan.secondScan;
+      if (secondScan == null) {
+        scannedProfile = scan.profile!;
+        break;
+      }
+
+      // Zalo đòi quét lần 2: hiện QR mới (cùng event qrGenerated để app cũ
+      // không cần đổi), poll tiếp bằng code mới và làm mới đồng hồ hết hạn.
+      zaloLog(
+        'Second QR scan required',
+        name: _logName,
+        data: {
+          'code': maskValue(secondScan.code),
+          'bytes': secondScan.qrImageBytes.length,
+        },
+      );
+      currentCode = secondScan.code;
+      expiresAt = DateTime.now().add(_qrExpiresAfter);
+      yield ZaloQrLoginEvent.qrGenerated(
+        qrImageBytes: secondScan.qrImageBytes,
+        qrCode: secondScan.code,
+      );
+    }
     zaloLog(
       'QR scanned',
       name: _logName,
@@ -164,19 +192,17 @@ class ZaloQrLoginService {
     );
     yield ZaloQrLoginEvent.scanned(profile: scannedProfile);
 
-    // Confirm dùng mã generate gốc như mọi reference (zca-js/Elixir/Go). Mã
-    // "xoay" mà luồng đa lớp trả về ở scan KHÔNG dùng cho confirm (đã thử,
-    // vẫn bị "Mã đăng nhập không hợp lệ").
-    await _waitForConfirm(
+    // Confirm dùng code hiện hành (code generate, hoặc code của lần quét thứ 2).
+    final confirmUrl = await _waitForConfirm(
       version: version,
-      code: generated.code,
+      code: currentCode,
       expiresAt: expiresAt,
       cancelToken: cancelToken,
     );
     zaloLog('QR confirmed on phone', name: _logName);
     yield const ZaloQrLoginEvent.confirmed();
 
-    await _getPlain(_checkSessionUrl, cancelToken: cancelToken);
+    await _getPlain(_safeCheckSessionUrl(confirmUrl), cancelToken: cancelToken);
     final userInfo = await _getJson(
       _userInfoUrl,
       cancelToken: cancelToken,
@@ -261,7 +287,7 @@ class ZaloQrLoginService {
   }) async {
     final response = await _postJson(
       'https://id.zalo.me/account/authen/qr/generate',
-      body: {'continue': _continuePc, 'v': version},
+      body: {'cliGenQR': '0', 'continue': _continueChat, 'v': version},
       cancelToken: cancelToken,
     );
 
@@ -284,7 +310,7 @@ class ZaloQrLoginService {
     );
   }
 
-  Future<ZaloProfile> _waitForScan({
+  Future<_ScanOutcome> _waitForScan({
     required String version,
     required String code,
     required DateTime expiresAt,
@@ -299,6 +325,7 @@ class ZaloQrLoginService {
           'https://id.zalo.me/account/authen/qr/waiting-scan',
           body: {'code': code, 'continue': _continueChat, 'v': version},
           cancelToken: cancelToken,
+          gatewayTimeoutAsWaiting: true,
         );
       } on DioException catch (error) {
         if (!_isTransientNetworkError(error)) {
@@ -343,30 +370,56 @@ class ZaloQrLoginService {
         throw const ZaloLoginException('Không nhận được thông tin từ QR scan.');
       }
 
-      // Chẩn đoán luồng "đa lớp" (enabledMultiLayer): luồng thường trả
-      // {display_name, avatar}; luồng đa lớp trả status + chatUid + code/token/
-      // image MỚI nhưng KHÔNG có display_name. Log lại để biết Zalo đang phục
-      // vụ luồng nào. Confirm vẫn dùng mã generate gốc (xem startLogin).
-      final scanCode = data['code'] as String?;
+      final status = data['status'] == null ? null : _asInt(data['status']);
       zaloLog(
         'QR scan payload',
         name: _logName,
         data: {
-          'status': data['status'],
+          'status': status,
           'hasDisplayName': data['display_name'] != null,
-          'codeRotated':
-              scanCode != null && scanCode.isNotEmpty && scanCode != code,
         },
       );
 
-      return ZaloProfile(
-        displayName: data['display_name'] as String? ?? 'Tài khoản Zalo',
-        avatarUrl: data['avatar'] as String? ?? '',
+      // status 5: Zalo báo thất bại (zca-js 1a718e1).
+      if (status == 5) {
+        throw const ZaloLoginException(
+          'Zalo báo đăng nhập QR thất bại. Vui lòng thử lại.',
+        );
+      }
+      // status 4: cần quét lần 2 với QR mới.
+      if (status == 4) {
+        final newCode = data['code'] as String?;
+        final newToken = data['token'] as String?;
+        final newImage = data['image'] as String?;
+        if (newCode == null ||
+            newCode.isEmpty ||
+            newToken == null ||
+            newToken.isEmpty ||
+            newImage == null ||
+            newImage.isEmpty) {
+          throw const ZaloLoginException(
+            'Zalo yêu cầu quét lần 2 nhưng không trả về mã QR mới.',
+          );
+        }
+        return _ScanOutcome.secondScan(
+          _GeneratedQrPayload(
+            code: newCode,
+            qrImageBytes: decodeZaloQrImage(newImage),
+          ),
+        );
+      }
+
+      return _ScanOutcome.scanned(
+        ZaloProfile(
+          displayName: data['display_name'] as String? ?? 'Tài khoản Zalo',
+          avatarUrl: data['avatar'] as String? ?? '',
+        ),
       );
     }
   }
 
-  Future<void> _waitForConfirm({
+  /// Trả về `data.url` (nếu Zalo cung cấp) để dùng cho checksession.
+  Future<String?> _waitForConfirm({
     required String version,
     required String code,
     required DateTime expiresAt,
@@ -379,14 +432,9 @@ class ZaloQrLoginService {
       try {
         response = await _postJson(
           'https://id.zalo.me/account/authen/qr/waiting-confirm',
-          body: {
-            'code': code,
-            'gToken': '',
-            'gAction': 'CONFIRM_QR',
-            'continue': _continueChat,
-            'v': version,
-          },
+          body: {'code': code, 'continue': _continueChat, 'v': version},
           cancelToken: cancelToken,
+          gatewayTimeoutAsWaiting: true,
         );
       } on DioException catch (error) {
         if (!_isTransientNetworkError(error)) {
@@ -419,6 +467,12 @@ class ZaloQrLoginService {
           'Bạn đã từ chối đăng nhập trên điện thoại.',
         );
       }
+      if (errorCode == -14) {
+        // Mã QR hết hạn phía server (zca-js 1a718e1 gọi handleQrTimeout).
+        throw const ZaloQrExpiredException(
+          'Mã QR đã hết hạn. Vui lòng tạo lại.',
+        );
+      }
       if (errorCode != 0) {
         final errorMessage = response['error_message'] as String?;
         throw ZaloLoginException(
@@ -426,8 +480,34 @@ class ZaloQrLoginService {
         );
       }
 
-      return;
+      final confirmData = _asNullableMap(response['data']);
+      final url = confirmData?['url'];
+      return url is String && url.isNotEmpty ? url : null;
     }
+  }
+
+  /// URL checksession từ waiting-confirm chỉ được theo nếu là https tới
+  /// `zalo.me` hoặc subdomain (cookie phiên sẽ được gửi kèm); ngược lại dùng
+  /// URL mặc định.
+  String _safeCheckSessionUrl(String? confirmUrl) {
+    if (confirmUrl == null) {
+      return _checkSessionUrl;
+    }
+    final uri = Uri.tryParse(confirmUrl);
+    final host = uri?.host.toLowerCase() ?? '';
+    final trusted =
+        uri != null &&
+        uri.scheme == 'https' &&
+        (host == 'zalo.me' || host.endsWith('.zalo.me'));
+    if (!trusted) {
+      zaloLog(
+        'Ignoring untrusted checksession url from waiting-confirm',
+        name: _logName,
+        data: {'host': host},
+      );
+      return _checkSessionUrl;
+    }
+    return confirmUrl;
   }
 
   Future<String> _getPlain(
@@ -492,6 +572,7 @@ class ZaloQrLoginService {
     String url, {
     required Map<String, String> body,
     CancelToken? cancelToken,
+    bool gatewayTimeoutAsWaiting = false,
   }) async {
     final response = await _client.post<String>(
       url,
@@ -505,16 +586,35 @@ class ZaloQrLoginService {
 
     _captureCookies(url, response);
     _logHttpResponse('POST', url, response);
+    if (gatewayTimeoutAsWaiting && _isGatewayTimeout(response)) {
+      return response;
+    }
     _ensureSuccessStatus(response);
     return response;
+  }
+
+  /// HTTP 502/504 khi poll waiting-scan/confirm coi như error_code 8
+  /// ("còn đang chờ"), zca-js 1a718e1.
+  bool _isGatewayTimeout(Response<String> response) {
+    final statusCode = response.statusCode;
+    return statusCode == 502 || statusCode == 504;
   }
 
   Future<Map<String, dynamic>> _postJson(
     String url, {
     required Map<String, String> body,
     CancelToken? cancelToken,
+    bool gatewayTimeoutAsWaiting = false,
   }) async {
-    final response = await _postForm(url, body: body, cancelToken: cancelToken);
+    final response = await _postForm(
+      url,
+      body: body,
+      cancelToken: cancelToken,
+      gatewayTimeoutAsWaiting: gatewayTimeoutAsWaiting,
+    );
+    if (gatewayTimeoutAsWaiting && _isGatewayTimeout(response)) {
+      return <String, dynamic>{'error_code': 8};
+    }
     final payload = _decodeJson(response.data ?? '{}');
     _logApiPayload(url, payload);
     return payload;
@@ -1189,6 +1289,17 @@ class ZaloQrExpiredException extends ZaloLoginException {
 
 class ZaloLoginDeclinedException extends ZaloLoginException {
   const ZaloLoginDeclinedException(super.message);
+}
+
+/// Kết quả một lần poll waiting-scan: đã quét ([profile]) hoặc cần quét lần 2
+/// ([secondScan], kèm QR mới).
+class _ScanOutcome {
+  const _ScanOutcome.scanned(ZaloProfile this.profile) : secondScan = null;
+  const _ScanOutcome.secondScan(_GeneratedQrPayload this.secondScan)
+    : profile = null;
+
+  final ZaloProfile? profile;
+  final _GeneratedQrPayload? secondScan;
 }
 
 class _GeneratedQrPayload {

@@ -23,7 +23,9 @@ class ZaloDartClient {
     ZaloSocketConnector? socketConnector,
     Future<void> Function()? onSessionExpired,
     Future<void> Function(ZaloSessionEndReason reason)? onSessionInvalidated,
+    String? viewerKey,
   }) : _credentials = credentials,
+       _viewerKey = viewerKey,
        _firstLaunchTime =
            firstLaunchTime ?? DateTime.now().millisecondsSinceEpoch,
        _randomStringBuilder = randomStringBuilder ?? _defaultRandomString,
@@ -40,6 +42,7 @@ class ZaloDartClient {
     Future<void> Function()? onSessionExpired,
     Future<void> Function(ZaloSessionEndReason reason)? onSessionInvalidated,
   }) : _credentials = snapshot.credentials,
+       _viewerKey = null,
        _firstLaunchTime = DateTime.now().millisecondsSinceEpoch,
        _randomStringBuilder = randomStringBuilder ?? _defaultRandomString,
        _socketConnector = socketConnector ?? _defaultSocketConnector,
@@ -85,6 +88,10 @@ class ZaloDartClient {
 
   final Dio _client;
   final ZaloCredentials _credentials;
+
+  /// `viewerkey` từ một lần đăng nhập trước (zca-js `Credentials.viewerKey`),
+  /// tuỳ chọn; chỉ gửi kèm getServerInfo trước khi có session.
+  final String? _viewerKey;
   final int _firstLaunchTime;
   final String Function(int? minLength, int? maxLength) _randomStringBuilder;
   final ZaloSocketConnector _socketConnector;
@@ -171,6 +178,29 @@ class ZaloDartClient {
       },
     );
 
+    // Zalo Web gọi getServerInfo một lần TRƯỚC khi có session để lấy cấu hình
+    // disaster recovery (dr_config: sp_mtn/bkt). zca-js 7d514b9. Lỗi ở bước
+    // này chỉ là cảnh báo, không làm hỏng đăng nhập.
+    var spMtn = -1;
+    var bkt = -1;
+    try {
+      final preSessionInfo = await _callGetServerInfo(
+        viewerKey: _viewerKey,
+        invalidateSessionOn401: false,
+      );
+      final drConfig = _drConfigFrom(preSessionInfo);
+      if (drConfig != null) {
+        spMtn = int.tryParse('${drConfig['supportMaintenance'] ?? -1}') ?? -1;
+        bkt = int.tryParse('${drConfig['bucketId'] ?? -1}') ?? -1;
+      }
+    } catch (error) {
+      zaloLog(
+        'Pre-session getServerInfo failed, continuing login',
+        name: _logName,
+        data: {'error': error.runtimeType.toString()},
+      );
+    }
+
     final loginData = await _callLoginApi();
 
     final uid = loginData['uid'] as String?;
@@ -208,7 +238,11 @@ class ZaloDartClient {
       },
     );
 
-    final serverInfo = await _callGetServerInfo();
+    final serverInfo = await _callGetServerInfo(
+      spMtn: spMtn,
+      bkt: bkt,
+      floatMenuPos: 'null',
+    );
     _settings = _asMap(serverInfo['settings'] ?? serverInfo['setttings']);
     _extraVersions = _asMap(serverInfo['extra_ver']);
     zaloLog(
@@ -618,6 +652,10 @@ class ZaloDartClient {
     );
   }
 
+  @Deprecated(
+    'Zalo removed /api/group/history; this call no longer works. '
+    'zca-js replaced it with getCloudMessage (not ported yet).',
+  )
   Future<ZaloGroupChatHistory> getGroupChatHistory(
     String groupId, {
     int count = 50,
@@ -728,20 +766,42 @@ class ZaloDartClient {
     return _asMap(decodedPayload['data']);
   }
 
-  Future<Map<String, dynamic>> _callGetServerInfo() async {
-    final baseParams = <String, dynamic>{
+  /// `features.dr_config` của một phản hồi getServerInfo (zca-js giữ cả lỗi
+  /// chính tả `setttings`), hoặc null nếu không có.
+  Map<String, dynamic>? _drConfigFrom(Map<String, dynamic> serverInfo) {
+    final settings = _asMap(serverInfo['setttings'] ?? serverInfo['settings']);
+    final features = _asMap(settings['features']);
+    final drConfig = features['dr_config'];
+    return drConfig is Map ? Map<String, dynamic>.from(drConfig) : null;
+  }
+
+  /// getServerInfo giống Zalo Web (zca-js 7d514b9): signkey tính trên MỌI
+  /// param được gửi. [viewerKey] chỉ gửi ở lần gọi trước session,
+  /// [floatMenuPos] chỉ gửi ở lần gọi sau đăng nhập.
+  Future<Map<String, dynamic>> _callGetServerInfo({
+    int spMtn = -1,
+    int bkt = -1,
+    String? floatMenuPos,
+    String? viewerKey,
+    bool invalidateSessionOn401 = true,
+  }) async {
+    final queryParams = <String, dynamic>{
       'imei': _credentials.imei,
       'type': _apiType,
       'client_version': _apiVersion,
       'computer_name': _computerName,
+      'sp_mtn': spMtn,
+      'bkt': bkt,
+      'floatMenuPos': ?floatMenuPos,
+      if (viewerKey != null && viewerKey.isNotEmpty) 'viewerKey': viewerKey,
     };
-
-    final queryParams = Map<String, dynamic>.from(baseParams)
-      ..['signkey'] = buildZaloSignKey('getserverinfo', baseParams);
+    queryParams['signkey'] = buildZaloSignKey('getserverinfo', queryParams);
 
     zaloLog('Calling Zalo getServerInfo', name: _logName);
-    final response = await _get(
+    final response = await _request(
+      'GET',
       _makeUrl(_serverInfoUrl, params: queryParams, includeApiVersion: false),
+      invalidateSessionOn401: invalidateSessionOn401,
     );
     final payload = _decodeJson(response.data ?? '{}');
 
