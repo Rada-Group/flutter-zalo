@@ -1051,3 +1051,17 @@ class ZaloOldGroupMessages {
   /// True when Zalo has more messages after the last one of this page.
   final bool hasMore;
 }
+
+/// One page of 1-1 messages from the realtime socket's catch-up request.
+///
+/// The page holds every user thread, not just one, so callers filter it by the
+/// thread they care about.
+class ZaloOldUserMessages {
+  const ZaloOldUserMessages({required this.messages, required this.hasMore});
+
+  /// Oldest first, across every 1-1 thread.
+  final List<ZaloMessage> messages;
+
+  /// True when Zalo has more messages after the last one of this page.
+  final bool hasMore;
+}

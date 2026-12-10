@@ -125,4 +125,82 @@ void main() {
     final client = _buildClient(_ServerSocket());
     expect(() => client.fetchOldGroupMessages(), throwsStateError);
   });
+
+  test('fetchOldUserMessages sends cmd 510 after the given id and returns '
+      'the user messages with the more flag', () async {
+    final socket = _ServerSocket();
+    final client = _buildClient(socket);
+    client.startListener().listen((_) {}, onError: (_) {});
+    await _pump();
+    socket.serverSend(1, 1, {'key': base64Encode(List<int>.filled(16, 1))});
+    await _pump();
+
+    final future = client.fetchOldUserMessages(lastMessageId: '100');
+    await _pump();
+    final request = socket.sent.lastWhere((f) => f.cmd == 510);
+    expect(request.subCmd, 1);
+    expect((jsonDecode(request.body) as Map)['lastId'], '100');
+
+    socket.serverEvent(510, 1, {
+      'more': 1,
+      'msgs': [
+        {'msgId': '201', 'idTo': 'uid-1', 'uidFrom': 'u2', 'dName': 'B',
+          'ts': '1700000002000', 'content': 'hello', 'msgType': 'webchat'},
+        {'msgId': '202', 'idTo': 'u3', 'uidFrom': '0', 'dName': 'Me',
+          'ts': '1700000003000', 'content': 'ok', 'msgType': 'webchat'},
+      ],
+    });
+    final page = await future;
+
+    expect(page.hasMore, isTrue);
+    expect(page.messages.map((m) => m.msgId), ['201', '202']);
+    expect(page.messages.first.threadId, 'u2');
+    expect(page.messages.first.senderUid, 'u2');
+    expect(page.messages.first.content, 'hello');
+    expect(page.messages.last.threadId, 'u3');
+    expect(page.messages.last.isSelf, isTrue);
+    await client.stopListener();
+  });
+
+  test('fetchOldUserMessages fails fast before the socket is ready', () {
+    final client = _buildClient(_ServerSocket());
+    expect(() => client.fetchOldUserMessages(), throwsStateError);
+  });
+
+  test('a cmd 511 frame completes only the group waiter and a cmd 510 frame '
+      'only the user waiter', () async {
+    final socket = _ServerSocket();
+    final client = _buildClient(socket);
+    client.startListener().listen((_) {}, onError: (_) {});
+    await _pump();
+    socket.serverSend(1, 1, {'key': base64Encode(List<int>.filled(16, 1))});
+    await _pump();
+
+    var userDone = false;
+    final userFuture = client.fetchOldUserMessages();
+    userFuture.then((_) => userDone = true);
+    final firstGroupFuture = client.fetchOldGroupMessages();
+    await _pump();
+
+    socket.serverEvent(511, 1, {'more': 0, 'groupMsgs': const []});
+    await firstGroupFuture;
+    await _pump();
+    expect(userDone, isFalse);
+
+    var groupDone = false;
+    final groupFuture = client.fetchOldGroupMessages(lastMessageId: '1');
+    groupFuture.then((_) => groupDone = true);
+    await _pump();
+
+    socket.serverEvent(510, 1, {'more': 0, 'msgs': const []});
+    final userPage = await userFuture;
+    await _pump();
+    expect(userPage.messages, isEmpty);
+    expect(groupDone, isFalse);
+
+    socket.serverEvent(511, 1, {'more': 0, 'groupMsgs': const []});
+    final groupPage = await groupFuture;
+    expect(groupPage.messages, isEmpty);
+    await client.stopListener();
+  });
 }
