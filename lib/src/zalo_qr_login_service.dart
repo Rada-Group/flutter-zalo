@@ -58,6 +58,8 @@ class ZaloQrLoginService {
   static const _loginPageUrl =
       'https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F';
   static const _continueChat = 'https://chat.zalo.me/';
+  // Bootstrap logininfo + generate dùng zalo.me/pc (luồng đăng nhập PC; dùng chat.zalo.me bị lỗi "Mã QR đăng nhập không hợp lệ", hồi quy 7505541 đã sửa ở 8c713e4); scan + confirm giữ _continueChat.
+  static const _continuePc = 'https://zalo.me/pc';
   // Bootstrap, generate, scan và confirm đều dùng continue=chat.zalo.me, khớp
   // zca-js 1a718e1 (24/11/2026). Lịch sử: commit 8c713e4 từng lùi về
   // continue=zalo.me/pc vì khi chỉ đổi URL sang chat.zalo.me, Zalo phục vụ luồng
@@ -129,7 +131,7 @@ class ZaloQrLoginService {
 
     await _postForm(
       'https://id.zalo.me/account/logininfo',
-      body: {'continue': _continueChat, 'v': version},
+      body: {'continue': _continuePc, 'v': version},
       cancelToken: cancelToken,
     );
     zaloLog('Completed logininfo bootstrap', name: _logName);
@@ -287,7 +289,7 @@ class ZaloQrLoginService {
   }) async {
     final response = await _postJson(
       'https://id.zalo.me/account/authen/qr/generate',
-      body: {'cliGenQR': '0', 'continue': _continueChat, 'v': version},
+      body: {'cliGenQR': '0', 'continue': _continuePc, 'v': version},
       cancelToken: cancelToken,
     );
 

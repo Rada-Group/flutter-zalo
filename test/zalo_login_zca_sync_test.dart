@@ -228,16 +228,16 @@ ZaloDartClient _sessionClient(_SessionAdapter adapter, {String? viewerKey}) {
 void main() {
   group('QR login (zca-js 1a718e1)', () {
     test(
-      'generate sends cliGenQR=0 and continue=chat.zalo.me; logininfo uses chat.zalo.me',
+      'generate sends cliGenQR=0 and continue=zalo.me/pc; logininfo uses zalo.me/pc',
       () async {
         final adapter = _QrAdapter(scan: [_scanOk], confirm: [_confirmOk]);
         await _service(adapter).startLogin().drain<void>();
 
         final generate = adapter.to('/account/authen/qr/generate').single;
         expect(generate.form['cliGenQR'], '0');
-        expect(generate.form['continue'], 'https://chat.zalo.me/');
+        expect(generate.form['continue'], 'https://zalo.me/pc');
         final info = adapter.to('/account/logininfo').single;
-        expect(info.form['continue'], 'https://chat.zalo.me/');
+        expect(info.form['continue'], 'https://zalo.me/pc');
         expect(
           generate.headers['Referer'],
           'https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F',
