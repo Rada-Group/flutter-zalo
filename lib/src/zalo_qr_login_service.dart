@@ -58,13 +58,13 @@ class ZaloQrLoginService {
   static const _loginPageUrl =
       'https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F';
   static const _continueChat = 'https://chat.zalo.me/';
-  // Bootstrap logininfo + generate dùng zalo.me/pc (luồng đăng nhập PC; dùng chat.zalo.me bị lỗi "Mã QR đăng nhập không hợp lệ", hồi quy 7505541 đã sửa ở 8c713e4); scan + confirm giữ _continueChat.
   static const _continuePc = 'https://zalo.me/pc';
-  // Bootstrap, generate, scan và confirm đều dùng continue=chat.zalo.me, khớp
-  // zca-js 1a718e1 (24/11/2026). Lịch sử: commit 8c713e4 từng lùi về
-  // continue=zalo.me/pc vì khi chỉ đổi URL sang chat.zalo.me, Zalo phục vụ luồng
-  // QR "đa lớp" (enabledMultiLayer) và confirm trả "Mã đăng nhập không hợp lệ".
-  // zca-js 1a718e1 xử lý luồng đó bằng bộ thay đổi đi cùng nhau, nay đã port đủ:
+  // logininfo + generate dùng continue=zalo.me/pc (luồng đăng nhập PC); scan +
+  // confirm dùng continue=chat.zalo.me. Dùng chat.zalo.me cho bootstrap khiến
+  // Zalo phục vụ luồng QR "đa lớp" (enabledMultiLayer) và trả "Mã đăng nhập
+  // không hợp lệ": commit 8c713e4 đã sửa bằng zalo.me/pc, port 7505541 lỡ lùi
+  // về chat.zalo.me làm lỗi tái phát, nay khôi phục. Phần còn lại theo
+  // zca-js 1a718e1 (24/11/2026), đã port đủ:
   //  - generate gửi cliGenQR=0 (dùng ảnh QR của server);
   //  - bỏ bước verify-client;
   //  - waiting-scan trả data.status 4 = cần quét lần 2 với code/token/image MỚI
