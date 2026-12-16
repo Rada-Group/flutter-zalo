@@ -286,10 +286,10 @@ void main() {
 
         final scans = adapter.to('/account/authen/qr/waiting-scan');
         expect(scans.map((r) => r.form['code']), ['qr-code-1', 'qr-code-2']);
-        // confirm uses the NEW code
+        // confirm uses the ORIGINAL generate code
         expect(
           adapter.to('/account/authen/qr/waiting-confirm').single.form['code'],
-          'qr-code-2',
+          'qr-code-1',
         );
         expect(events.last.type, ZaloQrLoginEventType.success);
       },

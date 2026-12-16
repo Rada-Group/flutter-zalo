@@ -194,10 +194,12 @@ class ZaloQrLoginService {
     );
     yield ZaloQrLoginEvent.scanned(profile: scannedProfile);
 
-    // Confirm dùng code hiện hành (code generate, hoặc code của lần quét thứ 2).
+    // Confirm LUÔN dùng mã generate gốc, không dùng mã "xoay" của luồng đa lớp
+    // (status 4): mã xoay bị Zalo trả "Mã đăng nhập không hợp lệ" (kiểm ở 8c713e4;
+    // port 7505541 lỡ đổi sang currentCode gây lỗi chập chờn ở luồng đa lớp).
     final confirmUrl = await _waitForConfirm(
       version: version,
-      code: currentCode,
+      code: generated.code,
       expiresAt: expiresAt,
       cancelToken: cancelToken,
     );
