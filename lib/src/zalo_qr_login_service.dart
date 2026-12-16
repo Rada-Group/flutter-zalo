@@ -18,11 +18,13 @@ class ZaloQrLoginService {
     Future<String?> Function()? deviceCookieReader,
     Future<void> Function(String cookie)? deviceCookieWriter,
     Duration qrExpiresAfter = const Duration(seconds: 100),
+    int maxQrAutoRefreshes = 3,
   }) : _client = _buildHttpClient(client),
        _imeiResolver = imeiResolver ?? _defaultImeiResolver,
        _deviceCookieReader = deviceCookieReader,
        _deviceCookieWriter = deviceCookieWriter,
-       _qrExpiresAfter = qrExpiresAfter;
+       _qrExpiresAfter = qrExpiresAfter,
+       _maxQrAutoRefreshes = maxQrAutoRefreshes;
 
   static const String userAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -59,20 +61,17 @@ class ZaloQrLoginService {
       'https://id.zalo.me/account?continue=https%3A%2F%2Fchat.zalo.me%2F';
   static const _continueChat = 'https://chat.zalo.me/';
   static const _continuePc = 'https://zalo.me/pc';
-  // logininfo + generate dùng continue=zalo.me/pc (luồng đăng nhập PC); scan +
-  // confirm dùng continue=chat.zalo.me. Dùng chat.zalo.me cho bootstrap khiến
-  // Zalo phục vụ luồng QR "đa lớp" (enabledMultiLayer) và trả "Mã đăng nhập
-  // không hợp lệ": commit 8c713e4 đã sửa bằng zalo.me/pc, port 7505541 lỡ lùi
-  // về chat.zalo.me làm lỗi tái phát, nay khôi phục. Phần còn lại theo
-  // zca-js 1a718e1 (24/11/2026), đã port đủ:
-  //  - generate gửi cliGenQR=0 (dùng ảnh QR của server);
-  //  - bỏ bước verify-client;
-  //  - waiting-scan trả data.status 4 = cần quét lần 2 với code/token/image MỚI
-  //    (hiện QR mới, poll tiếp và confirm bằng code mới), 5 = thất bại;
+  // Các bước QR theo luồng cũ của zca-js trước 1a718e1 (giống app Zauto):
+  //  - logininfo + verify-client (type=device) + generate dùng
+  //    continue=zalo.me/pc, generate không gửi cliGenQR;
+  //  - waiting-scan + waiting-confirm dùng continue=chat.zalo.me;
+  //  - tự làm mới QR khi hết hạn lúc chờ quét (tối đa maxQrAutoRefreshes lần);
+  //  - confirm dùng mã generate gốc của QR đang hiện (không dùng mã xoay của
+  //    status 4).
+  // Giữ từ zca-js 1a718e1:
+  //  - waiting-scan trả data.status 4 = cần quét lần 2 (dự phòng), 5 = thất bại;
   //  - HTTP 502/504 khi poll coi như error_code 8 (tiếp tục chờ);
   //  - waiting-confirm bỏ gToken/gAction, có thể trả data.url cho checksession.
-  // Chưa kiểm chứng trên thiết bị thật; nếu confirm lại lỗi "Mã đăng nhập không
-  // hợp lệ" thì xem lại các bước trên trước khi đổi continue.
   static const _checkSessionUrl =
       'https://id.zalo.me/account/checksession'
       '?continue=https%3A%2F%2Fchat.zalo.me%2Findex.html';
@@ -88,6 +87,7 @@ class ZaloQrLoginService {
   final Future<String?> Function()? _deviceCookieReader;
   final Future<void> Function(String cookie)? _deviceCookieWriter;
   final Duration _qrExpiresAfter;
+  final int _maxQrAutoRefreshes;
   final _ZaloCookieJar _cookieJar = _ZaloCookieJar();
 
   static Dio _buildHttpClient(Dio? client) {
@@ -136,7 +136,14 @@ class ZaloQrLoginService {
     );
     zaloLog('Completed logininfo bootstrap', name: _logName);
 
-    final generated = await _generateQr(
+    await _postForm(
+      'https://id.zalo.me/account/verify-client',
+      body: {'type': 'device', 'continue': _continuePc, 'v': version},
+      cancelToken: cancelToken,
+    );
+    zaloLog('Completed verify-client bootstrap', name: _logName);
+
+    var generated = await _generateQr(
       version: version,
       cancelToken: cancelToken,
     );
@@ -156,14 +163,39 @@ class ZaloQrLoginService {
 
     var currentCode = generated.code;
     var expiresAt = initialExpiresAt;
+    var refreshCount = 0;
     ZaloProfile scannedProfile;
     while (true) {
-      final scan = await _waitForScan(
-        version: version,
-        code: currentCode,
-        expiresAt: expiresAt,
-        cancelToken: cancelToken,
-      );
+      final _ScanOutcome scan;
+      try {
+        scan = await _waitForScan(
+          version: version,
+          code: currentCode,
+          expiresAt: expiresAt,
+          cancelToken: cancelToken,
+        );
+      } on ZaloQrExpiredException {
+        if (refreshCount >= _maxQrAutoRefreshes) {
+          rethrow;
+        }
+        refreshCount += 1;
+        generated = await _generateQr(
+          version: version,
+          cancelToken: cancelToken,
+        );
+        zaloLog(
+          'QR auto-refreshed',
+          name: _logName,
+          data: {'refresh': refreshCount, 'code': maskValue(generated.code)},
+        );
+        currentCode = generated.code;
+        expiresAt = DateTime.now().add(_qrExpiresAfter);
+        yield ZaloQrLoginEvent.qrGenerated(
+          qrImageBytes: generated.qrImageBytes,
+          qrCode: generated.code,
+        );
+        continue;
+      }
       final secondScan = scan.secondScan;
       if (secondScan == null) {
         scannedProfile = scan.profile!;
@@ -194,7 +226,8 @@ class ZaloQrLoginService {
     );
     yield ZaloQrLoginEvent.scanned(profile: scannedProfile);
 
-    // Confirm LUÔN dùng mã generate gốc, không dùng mã "xoay" của luồng đa lớp
+    // Confirm LUÔN dùng mã generate gốc của QR đang hiện (mã của lần generate
+    // gần nhất, kể cả lần tự làm mới), không dùng mã "xoay" của luồng đa lớp
     // (status 4): mã xoay bị Zalo trả "Mã đăng nhập không hợp lệ" (kiểm ở 8c713e4;
     // port 7505541 lỡ đổi sang currentCode gây lỗi chập chờn ở luồng đa lớp).
     final confirmUrl = await _waitForConfirm(
@@ -291,7 +324,7 @@ class ZaloQrLoginService {
   }) async {
     final response = await _postJson(
       'https://id.zalo.me/account/authen/qr/generate',
-      body: {'cliGenQR': '0', 'continue': _continuePc, 'v': version},
+      body: {'continue': _continuePc, 'v': version},
       cancelToken: cancelToken,
     );
 

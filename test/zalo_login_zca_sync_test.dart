@@ -36,18 +36,24 @@ ResponseBody _html(String body) => ResponseBody.fromString(
 
 String _png(List<int> bytes) => 'data:image/png;base64,${base64Encode(bytes)}';
 
-/// Fake QR login server. [scanScript] / [confirmScript] answer successive polls.
+/// Fake QR login server. [scanScript] / [confirmScript] answer successive polls;
+/// when exhausted, [onScan] / [onConfirm] answer subsequent polls.
 class _QrAdapter implements HttpClientAdapter {
   _QrAdapter({
-    List<ResponseBody Function()>? scan,
-    List<ResponseBody Function()>? confirm,
+    List<FutureOr<ResponseBody> Function()>? scan,
+    List<FutureOr<ResponseBody> Function()>? confirm,
+    this.onScan,
+    this.onConfirm,
   }) : scanScript = scan ?? [],
        confirmScript = confirm ?? [];
 
-  final List<ResponseBody Function()> scanScript;
-  final List<ResponseBody Function()> confirmScript;
+  final List<FutureOr<ResponseBody> Function()> scanScript;
+  final List<FutureOr<ResponseBody> Function()> confirmScript;
+  final FutureOr<ResponseBody> Function(String code)? onScan;
+  final FutureOr<ResponseBody> Function()? onConfirm;
   final List<_Recorded> requests = [];
   final List<String> checkSessionUrls = [];
+  int _generateCount = 0;
 
   @override
   void close({bool force = false}) {}
@@ -76,21 +82,38 @@ class _QrAdapter implements HttpClientAdapter {
           '<script src="https://stc-zlogin.zdn.vn/main-1.0.0.js"></script>',
         );
       case '/account/logininfo':
+      case '/account/verify-client':
         return _json(const {'error_code': 0});
       case '/account/checksession':
         checkSessionUrls.add(options.uri.toString());
         return _json(const {'error_code': 0});
       case '/account/authen/qr/generate':
+        _generateCount += 1;
+        final code = _generateCount == 1
+            ? 'qr-code-1'
+            : 'qr-code-r${_generateCount - 1}';
+        final imageBytes = _generateCount == 1
+            ? const [1, 2, 3]
+            : [1, 2, 3, _generateCount];
         return _json({
-          'data': {
-            'code': 'qr-code-1',
-            'image': _png([1, 2, 3]),
-          },
+          'data': {'code': code, 'image': _png(imageBytes)},
         });
       case '/account/authen/qr/waiting-scan':
-        return scanScript.removeAt(0)();
+        if (scanScript.isNotEmpty) {
+          return await scanScript.removeAt(0)();
+        }
+        if (onScan != null) {
+          return await onScan!(form['code'] ?? '');
+        }
+        throw StateError('Unexpected waiting-scan call');
       case '/account/authen/qr/waiting-confirm':
-        return confirmScript.removeAt(0)();
+        if (confirmScript.isNotEmpty) {
+          return await confirmScript.removeAt(0)();
+        }
+        if (onConfirm != null) {
+          return await onConfirm!();
+        }
+        throw StateError('Unexpected waiting-confirm call');
       case '/jr/userinfo':
         return _json({
           'error_code': 0,
@@ -115,10 +138,30 @@ ResponseBody _scanOk() => _json({
 
 ResponseBody _confirmOk() => _json(const {'error_code': 0});
 
-ZaloQrLoginService _service(_QrAdapter adapter) {
+ZaloQrLoginService _service(
+  _QrAdapter adapter, {
+  Duration? qrExpiresAfter,
+  int? maxQrAutoRefreshes,
+}) {
   final dio = Dio(
     BaseOptions(responseType: ResponseType.plain, validateStatus: (_) => true),
   )..httpClientAdapter = adapter;
+  if (qrExpiresAfter != null && maxQrAutoRefreshes != null) {
+    return ZaloQrLoginService(
+      client: dio,
+      qrExpiresAfter: qrExpiresAfter,
+      maxQrAutoRefreshes: maxQrAutoRefreshes,
+    );
+  }
+  if (qrExpiresAfter != null) {
+    return ZaloQrLoginService(client: dio, qrExpiresAfter: qrExpiresAfter);
+  }
+  if (maxQrAutoRefreshes != null) {
+    return ZaloQrLoginService(
+      client: dio,
+      maxQrAutoRefreshes: maxQrAutoRefreshes,
+    );
+  }
   return ZaloQrLoginService(client: dio);
 }
 
@@ -228,13 +271,13 @@ ZaloDartClient _sessionClient(_SessionAdapter adapter, {String? viewerKey}) {
 void main() {
   group('QR login (zca-js 1a718e1)', () {
     test(
-      'generate sends cliGenQR=0 and continue=zalo.me/pc; logininfo uses zalo.me/pc',
+      'generate omits cliGenQR and uses continue=zalo.me/pc; logininfo uses zalo.me/pc',
       () async {
         final adapter = _QrAdapter(scan: [_scanOk], confirm: [_confirmOk]);
         await _service(adapter).startLogin().drain<void>();
 
         final generate = adapter.to('/account/authen/qr/generate').single;
-        expect(generate.form['cliGenQR'], '0');
+        expect(generate.form.containsKey('cliGenQR'), isFalse);
         expect(generate.form['continue'], 'https://zalo.me/pc');
         final info = adapter.to('/account/logininfo').single;
         expect(info.form['continue'], 'https://zalo.me/pc');
@@ -245,13 +288,201 @@ void main() {
       },
     );
 
-    test('no verify-client request is sent', () async {
-      final adapter = _QrAdapter(scan: [_scanOk], confirm: [_confirmOk]);
-      await _service(adapter).startLogin().drain<void>();
+    test(
+      'verify-client is sent once with type=device and continue=zalo.me/pc, between logininfo and generate',
+      () async {
+        final adapter = _QrAdapter(scan: [_scanOk], confirm: [_confirmOk]);
+        await _service(adapter).startLogin().drain<void>();
 
+        final verifyCalls = adapter.to('/account/verify-client');
+        expect(verifyCalls, hasLength(1));
+        final verify = verifyCalls.single;
+        expect(verify.form['type'], 'device');
+        expect(verify.form['continue'], 'https://zalo.me/pc');
+        expect(verify.form['v'], '1.0.0');
+
+        final paths = adapter.requests.map((r) => r.path).toList();
+        final loginInfoIdx = paths.indexOf('/account/logininfo');
+        final verifyIdx = paths.indexOf('/account/verify-client');
+        final generateIdx = paths.indexOf('/account/authen/qr/generate');
+        expect(loginInfoIdx, greaterThanOrEqualTo(0));
+        expect(verifyIdx, greaterThan(loginInfoIdx));
+        expect(generateIdx, greaterThan(verifyIdx));
+      },
+    );
+
+    test(
+      'expired QR while waiting for scan is regenerated and the new code is polled and confirmed',
+      () async {
+        var firstQrWaits = 0;
+        final adapter = _QrAdapter(
+          onScan: (code) async {
+            if (code == 'qr-code-1') {
+              firstQrWaits += 1;
+              if (firstQrWaits >= 2) {
+                await Future<void>.delayed(const Duration(milliseconds: 60));
+              }
+              return _json(const {'error_code': 8});
+            }
+            return _scanOk();
+          },
+          confirm: [_confirmOk],
+        );
+        final events = <ZaloQrLoginEvent>[];
+        await _service(
+          adapter,
+          qrExpiresAfter: const Duration(milliseconds: 50),
+        ).startLogin().forEach(events.add);
+
+        final qrEvents = events
+            .where((e) => e.type == ZaloQrLoginEventType.qrGenerated)
+            .toList();
+        expect(qrEvents, hasLength(2));
+        expect(qrEvents[0].qrCode, 'qr-code-1');
+        expect(qrEvents[1].qrCode, 'qr-code-r1');
+        expect(qrEvents[1].qrImageBytes, Uint8List.fromList([1, 2, 3, 2]));
+
+        expect(adapter.to('/account'), hasLength(1));
+        expect(adapter.to('/account/logininfo'), hasLength(1));
+        expect(adapter.to('/account/verify-client'), hasLength(1));
+        expect(adapter.to('/account/authen/qr/generate'), hasLength(2));
+        expect(
+          adapter.to('/account/authen/qr/waiting-scan').last.form['code'],
+          'qr-code-r1',
+        );
+        expect(
+          adapter.to('/account/authen/qr/waiting-confirm').single.form['code'],
+          'qr-code-r1',
+        );
+        expect(events.last.type, ZaloQrLoginEventType.success);
+      },
+    );
+
+    test(
+      'gives up with ZaloQrExpiredException after maxQrAutoRefreshes',
+      () async {
+        final adapter = _QrAdapter(
+          onScan: (_) async {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            return _json(const {'error_code': 8});
+          },
+        );
+        await expectLater(
+          _service(
+            adapter,
+            qrExpiresAfter: const Duration(milliseconds: 10),
+            maxQrAutoRefreshes: 1,
+          ).startLogin().drain<void>(),
+          throwsA(isA<ZaloQrExpiredException>()),
+        );
+
+        expect(adapter.to('/account/authen/qr/generate'), hasLength(2));
+      },
+    );
+
+    test('expiry while waiting for confirm does not regenerate', () async {
+      final adapter = _QrAdapter(
+        scan: [_scanOk],
+        onConfirm: () async {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          return _json(const {'error_code': 8});
+        },
+      );
+      await expectLater(
+        _service(
+          adapter,
+          qrExpiresAfter: const Duration(milliseconds: 10),
+          maxQrAutoRefreshes: 3,
+        ).startLogin().drain<void>(),
+        throwsA(isA<ZaloQrExpiredException>()),
+      );
+
+      expect(adapter.to('/account/authen/qr/generate'), hasLength(1));
+    });
+
+    test(
+      'status 4 after auto-refresh still confirms with the latest generated code',
+      () async {
+        final adapter = _QrAdapter(
+          onScan: (code) async {
+            if (code == 'qr-code-1') {
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+              return _json(const {'error_code': 8});
+            }
+            if (code == 'qr-code-r1') {
+              return _json({
+                'error_code': 0,
+                'data': {
+                  'status': 4,
+                  'code': 'qr-code-rot',
+                  'token': 'tok-rot',
+                  'image': _png([7, 7]),
+                },
+              });
+            }
+            return _scanOk();
+          },
+          confirm: [_confirmOk],
+        );
+        final events = <ZaloQrLoginEvent>[];
+        await _service(
+          adapter,
+          qrExpiresAfter: const Duration(milliseconds: 10),
+          maxQrAutoRefreshes: 2,
+        ).startLogin().forEach(events.add);
+
+        expect(adapter.to('/account/authen/qr/generate'), hasLength(2));
+        expect(
+          adapter
+              .to('/account/authen/qr/waiting-scan')
+              .map((r) => r.form['code']),
+          ['qr-code-1', 'qr-code-r1', 'qr-code-rot'],
+        );
+        expect(
+          adapter.to('/account/authen/qr/waiting-confirm').single.form['code'],
+          'qr-code-r1',
+        );
+        expect(events.last.type, ZaloQrLoginEventType.success);
+      },
+    );
+
+    test('status 4 does not reset maxQrAutoRefreshes', () async {
+      final adapter = _QrAdapter(
+        onScan: (code) async {
+          if (code == 'qr-code-1') {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+            return _json(const {'error_code': 8});
+          }
+          if (code == 'qr-code-r1') {
+            return _json({
+              'error_code': 0,
+              'data': {
+                'status': 4,
+                'code': 'qr-code-rot',
+                'token': 'tok-rot',
+                'image': _png([8, 8]),
+              },
+            });
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          return _json(const {'error_code': 8});
+        },
+      );
+      await expectLater(
+        _service(
+          adapter,
+          qrExpiresAfter: const Duration(milliseconds: 10),
+          maxQrAutoRefreshes: 1,
+        ).startLogin().drain<void>(),
+        throwsA(isA<ZaloQrExpiredException>()),
+      );
+
+      expect(adapter.to('/account/authen/qr/generate'), hasLength(2));
       expect(
-        adapter.requests.map((r) => r.path),
-        isNot(contains('/account/verify-client')),
+        adapter
+            .to('/account/authen/qr/waiting-scan')
+            .map((r) => r.form['code']),
+        ['qr-code-1', 'qr-code-r1', 'qr-code-rot'],
       );
     });
 
