@@ -467,94 +467,149 @@ class ZaloQrLoginService {
 
     Future<void> runParallelConfirmLoop() async {
       var attempts = 0;
-      while (!settled && !pollCoordinator.isOuterCancelled) {
-        attempts += 1;
-        final isExpiredNow = scanExpired || DateTime.now().isAfter(expiresAt);
-        final startedAt = DateTime.now();
-        final _PollRequest request;
-        try {
-          request = pollCoordinator.beginPoll();
-        } catch (error, stackTrace) {
-          winError(error, stackTrace);
-          return;
-        }
-        phaseRequests.add(request);
-        Map<String, dynamic> response;
-        try {
-          final call = _postJson(
-            'https://id.zalo.me/account/authen/qr/waiting-confirm',
-            body: {'code': confirmCode, 'continue': _continueChat, 'v': version},
-            cancelToken: request.token,
-            receiveTimeout: isExpiredNow ? _confirmProbeReceiveTimeout : null,
-            gatewayTimeoutAsWaiting: true,
-          );
-          response = isExpiredNow
-              ? await call.timeout(_confirmProbeReceiveTimeout)
-              : await call;
-        } on TimeoutException {
-          if (!request.token.isCancelled) {
-            request.token.cancel('parallel_confirm_timeout');
-          }
-          if (pollCoordinator.isOuterCancelled) {
-            winError(pollCoordinator.outerCancelError(), StackTrace.current);
-            return;
-          }
-          if (settled || request.cancelledForRace) {
-            return;
-          }
-          if (request.cancelledForResume) {
-            continue;
-          }
-          if (scanExpired) {
-            zaloLog(
-              'Parallel waiting-confirm timed out after scan expiry',
-              name: _logName,
-              data: {'timeoutSec': _confirmProbeReceiveTimeout.inSeconds},
-            );
-            winError(
-              const _ScanExpiredException(confirmAlreadyChecked: true),
-              StackTrace.current,
-            );
-            return;
-          }
-          // Before waiting-scan receives a real server 8 after expiry, a
-          // timeout is treated as a transient network error (D3) subject to the
-          // prolonged-offline grace period.
-          zaloLog(
-            'Parallel waiting-confirm timed out before server expiry confirmation, retrying',
-            name: _logName,
-            data: {'attempt': attempts},
-          );
-          if (_hasExceededTransientErrorGrace(expiresAt)) {
-            winError(
-              const _ScanExpiredException(confirmAlreadyChecked: false),
-              StackTrace.current,
-            );
-            return;
-          }
-          await pollCoordinator.waitBeforeRetry(_pollRetryDelay);
-          continue;
-        } on DioException catch (error, stackTrace) {
-          if (pollCoordinator.isOuterCancelled) {
+      final errorStreak = _TransientErrorStreak(pollCoordinator);
+      try {
+        while (!settled && !pollCoordinator.isOuterCancelled) {
+          attempts += 1;
+          final isExpiredNow = scanExpired || DateTime.now().isAfter(expiresAt);
+          final startedAt = DateTime.now();
+          final _PollRequest request;
+          try {
+            request = pollCoordinator.beginPoll();
+          } catch (error, stackTrace) {
             winError(error, stackTrace);
             return;
           }
-          if (settled || request.cancelledForRace) {
-            return;
-          }
-          if (request.cancelledForResume) {
+          phaseRequests.add(request);
+          Map<String, dynamic> response;
+          try {
+            final call = _postJson(
+              'https://id.zalo.me/account/authen/qr/waiting-confirm',
+              body: {'code': confirmCode, 'continue': _continueChat, 'v': version},
+              cancelToken: request.token,
+              receiveTimeout: isExpiredNow ? _confirmProbeReceiveTimeout : null,
+              gatewayTimeoutAsWaiting: true,
+            );
+            response = isExpiredNow
+                ? await call.timeout(_confirmProbeReceiveTimeout)
+                : await call;
+          } on TimeoutException {
+            if (!request.token.isCancelled) {
+              request.token.cancel('parallel_confirm_timeout');
+            }
+            if (pollCoordinator.isOuterCancelled) {
+              winError(pollCoordinator.outerCancelError(), StackTrace.current);
+              return;
+            }
+            if (settled || request.cancelledForRace) {
+              return;
+            }
+            if (request.cancelledForResume) {
+              errorStreak.reset();
+              continue;
+            }
+            if (scanExpired) {
+              zaloLog(
+                'Parallel waiting-confirm timed out after scan expiry',
+                name: _logName,
+                data: {'timeoutSec': _confirmProbeReceiveTimeout.inSeconds},
+              );
+              winError(
+                const _ScanExpiredException(confirmAlreadyChecked: true),
+                StackTrace.current,
+              );
+              return;
+            }
+            // Before waiting-scan receives a real server 8 after expiry, a
+            // timeout is treated as a transient network error (D3) subject to the
+            // consecutive transient-error grace period (N1).
             zaloLog(
-              'Parallel waiting-confirm cancelled due to app resume, retrying immediately',
+              'Parallel waiting-confirm timed out before server expiry confirmation, retrying',
               name: _logName,
               data: {'attempt': attempts},
             );
+            if (errorStreak.recordAndShouldExpire(
+              expiresAt,
+              _transientErrorGraceAfterExpiry,
+            )) {
+              winError(
+                const _ScanExpiredException(confirmAlreadyChecked: false),
+                StackTrace.current,
+              );
+              return;
+            }
+            await pollCoordinator.waitBeforeRetry(_pollRetryDelay);
             continue;
-          }
-          if (!_isTransientNetworkError(error)) {
+          } on DioException catch (error, stackTrace) {
+            if (pollCoordinator.isOuterCancelled) {
+              winError(error, stackTrace);
+              return;
+            }
+            if (settled || request.cancelledForRace) {
+              return;
+            }
+            if (request.cancelledForResume) {
+              errorStreak.reset();
+              zaloLog(
+                'Parallel waiting-confirm cancelled due to app resume, retrying immediately',
+                name: _logName,
+                data: {'attempt': attempts},
+              );
+              continue;
+            }
+            if (!_isTransientNetworkError(error)) {
+              zaloLog(
+                'Parallel waiting-confirm hit non-transient error; stopping parallel check',
+                name: _logName,
+                data: {'attempt': attempts, 'type': error.type.name},
+              );
+              confirmLoopRunning = false;
+              if (scanExpired) {
+                winError(
+                  const _ScanExpiredException(confirmAlreadyChecked: true),
+                  StackTrace.current,
+                );
+              }
+              return;
+            }
             zaloLog(
-              'Parallel waiting-confirm hit non-transient error; stopping parallel check',
+              'Parallel waiting-confirm hit transient network error, retrying',
               name: _logName,
               data: {'attempt': attempts, 'type': error.type.name},
+            );
+            if (scanExpired) {
+              winError(
+                const _ScanExpiredException(confirmAlreadyChecked: true),
+                StackTrace.current,
+              );
+              return;
+            }
+            if (errorStreak.recordAndShouldExpire(
+              expiresAt,
+              _transientErrorGraceAfterExpiry,
+            )) {
+              winError(
+                const _ScanExpiredException(confirmAlreadyChecked: false),
+                StackTrace.current,
+              );
+              return;
+            }
+            await pollCoordinator.waitBeforeRetry(_pollRetryDelay);
+            continue;
+          } catch (error) {
+            if (pollCoordinator.isOuterCancelled) {
+              winError(pollCoordinator.outerCancelError(), StackTrace.current);
+              return;
+            }
+            if (settled || request.cancelledForRace) {
+              return;
+            }
+            // Non-DioException errors (HTTP 4xx/5xx, malformed JSON, etc.) stop
+            // only the parallel confirm check and leave waiting-scan running (D7).
+            zaloLog(
+              'Parallel waiting-confirm hit unexpected error; stopping parallel check',
+              name: _logName,
+              data: {'attempt': attempts, 'error': error.runtimeType.toString()},
             );
             confirmLoopRunning = false;
             if (scanExpired) {
@@ -564,42 +619,79 @@ class ZaloQrLoginService {
               );
             }
             return;
+          } finally {
+            phaseRequests.remove(request);
+            pollCoordinator.endRequest(request);
           }
-          zaloLog(
-            'Parallel waiting-confirm hit transient network error, retrying',
-            name: _logName,
-            data: {'attempt': attempts, 'type': error.type.name},
-          );
-          if (scanExpired) {
+
+          if (pollCoordinator.isOuterCancelled) {
+            winError(pollCoordinator.outerCancelError(), StackTrace.current);
+            return;
+          }
+          if (settled) {
+            return;
+          }
+
+          // Any real server response resets the consecutive transient-error streak.
+          errorStreak.reset();
+          final errorCode = _asInt(response['error_code']);
+          if (attempts == 1 || attempts % 5 == 0 || errorCode != 8) {
+            zaloLog(
+              'Parallel waiting-confirm response',
+              name: _logName,
+              data: {'attempt': attempts, 'errorCode': errorCode},
+            );
+          }
+          if (errorCode == 8) {
+            if (scanExpired || DateTime.now().isAfter(expiresAt)) {
+              winError(
+                const _ScanExpiredException(confirmAlreadyChecked: true),
+                StackTrace.current,
+              );
+              return;
+            }
+            onServerResponse?.call();
+            await _waitRemainingPollInterval(startedAt, pollCoordinator);
+            continue;
+          }
+          if (errorCode == 0) {
+            onServerResponse?.call();
+            final confirmData = _asNullableMap(response['data']);
+            final url = confirmData?['url'];
+            winOutcome(
+              _ScanPhaseOutcome.confirmed(
+                url is String && url.isNotEmpty ? url : null,
+              ),
+            );
+            return;
+          }
+          if (errorCode == -13) {
+            onServerResponse?.call();
+            winError(
+              const ZaloLoginDeclinedException(
+                'Bạn đã từ chối đăng nhập trên điện thoại.',
+              ),
+              StackTrace.current,
+            );
+            return;
+          }
+          if (errorCode == -14) {
+            // Do not invoke onServerResponse here (we are about to auto-refresh)
+            // and skip a redundant D4 probe since waiting-confirm already
+            // reported expiry for this QR code.
             winError(
               const _ScanExpiredException(confirmAlreadyChecked: true),
               StackTrace.current,
             );
             return;
           }
-          if (_hasExceededTransientErrorGrace(expiresAt)) {
-            winError(
-              const _ScanExpiredException(confirmAlreadyChecked: false),
-              StackTrace.current,
-            );
-            return;
-          }
-          await pollCoordinator.waitBeforeRetry(_pollRetryDelay);
-          continue;
-        } catch (error) {
-          if (pollCoordinator.isOuterCancelled) {
-            winError(pollCoordinator.outerCancelError(), StackTrace.current);
-            return;
-          }
-          if (settled || request.cancelledForRace) {
-            return;
-          }
-          // Non-DioException errors (HTTP 4xx/5xx, malformed JSON, etc.) stop
-          // only the parallel confirm check and leave waiting-scan running (D7).
+          // Any unexpected error code on the parallel check stops only that
+          // loop, does not invoke onServerResponse, and lets waiting-scan
+          // continue unaffected (D7).
           zaloLog(
-            'Parallel waiting-confirm hit unexpected error; stopping parallel check',
+            'Parallel waiting-confirm returned unexpected code; stopping parallel check',
             name: _logName,
-            data: {'attempt': attempts, 'error': error.runtimeType.toString()},
+            data: {'errorCode': errorCode},
           );
           confirmLoopRunning = false;
           if (scanExpired) {
@@ -609,11 +701,11 @@ class ZaloQrLoginService {
             );
           }
           return;
-        } finally {
-          phaseRequests.remove(request);
-          pollCoordinator.endRequest(request);
         }
-
+        if (!settled && pollCoordinator.isOuterCancelled) {
+          winError(pollCoordinator.outerCancelError(), StackTrace.current);
+        }
+      } catch (error) {
         if (pollCoordinator.isOuterCancelled) {
           winError(pollCoordinator.outerCancelError(), StackTrace.current);
           return;
@@ -621,65 +713,12 @@ class ZaloQrLoginService {
         if (settled) {
           return;
         }
-
-        final errorCode = _asInt(response['error_code']);
-        if (attempts == 1 || attempts % 5 == 0 || errorCode != 8) {
-          zaloLog(
-            'Parallel waiting-confirm response',
-            name: _logName,
-            data: {'attempt': attempts, 'errorCode': errorCode},
-          );
-        }
-        if (errorCode == 8) {
-          if (scanExpired || DateTime.now().isAfter(expiresAt)) {
-            winError(
-              const _ScanExpiredException(confirmAlreadyChecked: true),
-              StackTrace.current,
-            );
-            return;
-          }
-          onServerResponse?.call();
-          await _waitRemainingPollInterval(startedAt, pollCoordinator);
-          continue;
-        }
-        if (errorCode == 0) {
-          onServerResponse?.call();
-          final confirmData = _asNullableMap(response['data']);
-          final url = confirmData?['url'];
-          winOutcome(
-            _ScanPhaseOutcome.confirmed(
-              url is String && url.isNotEmpty ? url : null,
-            ),
-          );
-          return;
-        }
-        if (errorCode == -13) {
-          onServerResponse?.call();
-          winError(
-            const ZaloLoginDeclinedException(
-              'Bạn đã từ chối đăng nhập trên điện thoại.',
-            ),
-            StackTrace.current,
-          );
-          return;
-        }
-        if (errorCode == -14) {
-          // Do not invoke onServerResponse here (we are about to auto-refresh)
-          // and skip a redundant D4 probe since waiting-confirm already
-          // reported expiry for this QR code.
-          winError(
-            const _ScanExpiredException(confirmAlreadyChecked: true),
-            StackTrace.current,
-          );
-          return;
-        }
-        // Any unexpected error code on the parallel check stops only that
-        // loop, does not invoke onServerResponse, and lets waiting-scan
-        // continue unaffected (D7).
+        // Also guards response parsing (e.g. malformed data type) and
+        // onServerResponse callbacks so no async error escapes (N3).
         zaloLog(
-          'Parallel waiting-confirm returned unexpected code; stopping parallel check',
+          'Parallel waiting-confirm failed while handling response; stopping parallel check',
           name: _logName,
-          data: {'errorCode': errorCode},
+          data: {'attempt': attempts, 'error': error.runtimeType.toString()},
         );
         confirmLoopRunning = false;
         if (scanExpired) {
@@ -688,10 +727,6 @@ class ZaloQrLoginService {
             StackTrace.current,
           );
         }
-        return;
-      }
-      if (!settled && pollCoordinator.isOuterCancelled) {
-        winError(pollCoordinator.outerCancelError(), StackTrace.current);
       }
     }
 
@@ -705,6 +740,7 @@ class ZaloQrLoginService {
 
     Future<void> runScanLoop() async {
       var attempts = 0;
+      final errorStreak = _TransientErrorStreak(pollCoordinator);
       try {
         while (!settled && !pollCoordinator.isOuterCancelled) {
           attempts += 1;
@@ -728,6 +764,7 @@ class ZaloQrLoginService {
               return;
             }
             if (request.cancelledForResume) {
+              errorStreak.reset();
               zaloLog(
                 'Waiting scan cancelled due to app resume, retrying immediately',
                 name: _logName,
@@ -745,8 +782,12 @@ class ZaloQrLoginService {
               data: {'attempt': attempts, 'type': error.type.name},
             );
             // Transient network errors never trigger local expiry immediately;
-            // only fall back to expiry if offline persists past the grace window.
-            if (_hasExceededTransientErrorGrace(expiresAt)) {
+            // only fall back to expiry if a consecutive error streak lasts past
+            // the grace window while locally expired (N1).
+            if (errorStreak.recordAndShouldExpire(
+              expiresAt,
+              _transientErrorGraceAfterExpiry,
+            )) {
               winError(
                 const _ScanExpiredException(confirmAlreadyChecked: false),
                 StackTrace.current,
@@ -768,6 +809,7 @@ class ZaloQrLoginService {
             return;
           }
 
+          errorStreak.reset();
           final errorCode = _asInt(response['error_code']);
           if (attempts == 1 || attempts % 5 == 0 || errorCode != 8) {
             zaloLog(
@@ -897,65 +939,103 @@ class ZaloQrLoginService {
   /// One-shot waiting-confirm check executed before auto-refreshing an expired
   /// QR code while waiting for scan. Uses the original generated QR code and a
   /// short receive timeout so an already-confirmed login is not discarded.
+  /// Retries exactly once after [_pollRetryDelay] on a transient network error
+  /// or timeout (N2).
   Future<_ConfirmProbeOutcome> _probeConfirmOnExpiry({
     required String version,
     required String code,
     required _PollCoordinator pollCoordinator,
   }) async {
-    final request = pollCoordinator.beginProbe();
-    Map<String, dynamic> response;
-    try {
-      response = await _postJson(
-        'https://id.zalo.me/account/authen/qr/waiting-confirm',
-        body: {'code': code, 'continue': _continueChat, 'v': version},
-        cancelToken: request.token,
-        receiveTimeout: _confirmProbeReceiveTimeout,
-        gatewayTimeoutAsWaiting: true,
-      ).timeout(_confirmProbeReceiveTimeout);
-    } on TimeoutException {
-      if (!request.token.isCancelled) {
-        request.token.cancel('confirm_probe_timeout');
+    for (var attempt = 1; attempt <= 2; attempt += 1) {
+      final request = pollCoordinator.beginProbe();
+      Map<String, dynamic> response;
+      try {
+        response = await _postJson(
+          'https://id.zalo.me/account/authen/qr/waiting-confirm',
+          body: {'code': code, 'continue': _continueChat, 'v': version},
+          cancelToken: request.token,
+          receiveTimeout: _confirmProbeReceiveTimeout,
+          gatewayTimeoutAsWaiting: true,
+        ).timeout(_confirmProbeReceiveTimeout);
+      } on TimeoutException {
+        if (!request.token.isCancelled) {
+          request.token.cancel('confirm_probe_timeout');
+        }
+        if (pollCoordinator.isOuterCancelled) {
+          rethrow;
+        }
+        if (attempt == 1) {
+          zaloLog(
+            'Confirm probe on scan expiry timed out, retrying once',
+            name: _logName,
+            data: {'timeoutSec': _confirmProbeReceiveTimeout.inSeconds},
+          );
+          await pollCoordinator.waitBeforeRetry(_pollRetryDelay);
+          pollCoordinator.throwIfOuterCancelled();
+          continue;
+        }
+        zaloLog(
+          'Confirm probe on scan expiry timed out',
+          name: _logName,
+          data: {'timeoutSec': _confirmProbeReceiveTimeout.inSeconds},
+        );
+        return const _ConfirmProbeOutcome.notConfirmed();
+      } on DioException catch (error) {
+        if (pollCoordinator.isOuterCancelled) {
+          rethrow;
+        }
+        if (_isTransientNetworkError(error) && attempt == 1) {
+          zaloLog(
+            'Confirm probe on scan expiry hit transient network error, retrying once',
+            name: _logName,
+            data: {'type': error.type.name},
+          );
+          await pollCoordinator.waitBeforeRetry(_pollRetryDelay);
+          pollCoordinator.throwIfOuterCancelled();
+          continue;
+        }
+        zaloLog(
+          'Confirm probe on scan expiry failed, refreshing QR',
+          name: _logName,
+          data: {'error': error.runtimeType.toString(), 'type': error.type.name},
+        );
+        return const _ConfirmProbeOutcome.notConfirmed();
+      } catch (error) {
+        if (pollCoordinator.isOuterCancelled) {
+          rethrow;
+        }
+        zaloLog(
+          'Confirm probe on scan expiry failed, refreshing QR',
+          name: _logName,
+          data: {'error': error.runtimeType.toString()},
+        );
+        return const _ConfirmProbeOutcome.notConfirmed();
+      } finally {
+        pollCoordinator.endRequest(request);
       }
+
+      final errorCode = _asInt(response['error_code']);
       zaloLog(
-        'Confirm probe on scan expiry timed out',
+        'Confirm probe on scan expiry response',
         name: _logName,
-        data: {'timeoutSec': _confirmProbeReceiveTimeout.inSeconds},
+        data: {'errorCode': errorCode},
       );
-      return const _ConfirmProbeOutcome.notConfirmed();
-    } catch (error) {
-      if (pollCoordinator.isOuterCancelled) {
-        rethrow;
+      if (errorCode == -13) {
+        throw const ZaloLoginDeclinedException(
+          'Bạn đã từ chối đăng nhập trên điện thoại.',
+        );
       }
-      zaloLog(
-        'Confirm probe on scan expiry failed, refreshing QR',
-        name: _logName,
-        data: {'error': error.runtimeType.toString()},
-      );
-      return const _ConfirmProbeOutcome.notConfirmed();
-    } finally {
-      pollCoordinator.endRequest(request);
-    }
+      if (errorCode != 0) {
+        return const _ConfirmProbeOutcome.notConfirmed();
+      }
 
-    final errorCode = _asInt(response['error_code']);
-    zaloLog(
-      'Confirm probe on scan expiry response',
-      name: _logName,
-      data: {'errorCode': errorCode},
-    );
-    if (errorCode == -13) {
-      throw const ZaloLoginDeclinedException(
-        'Bạn đã từ chối đăng nhập trên điện thoại.',
+      final confirmData = _asNullableMap(response['data']);
+      final url = confirmData?['url'];
+      return _ConfirmProbeOutcome.confirmed(
+        url is String && url.isNotEmpty ? url : null,
       );
     }
-    if (errorCode != 0) {
-      return const _ConfirmProbeOutcome.notConfirmed();
-    }
-
-    final confirmData = _asNullableMap(response['data']);
-    final url = confirmData?['url'];
-    return _ConfirmProbeOutcome.confirmed(
-      url is String && url.isNotEmpty ? url : null,
-    );
+    return const _ConfirmProbeOutcome.notConfirmed();
   }
 
   /// Trả về `data.url` (nếu Zalo cung cấp) để dùng cho checksession.
@@ -967,6 +1047,7 @@ class ZaloQrLoginService {
     void Function()? onServerResponse,
   }) async {
     var attempts = 0;
+    final errorStreak = _TransientErrorStreak(pollCoordinator);
     while (true) {
       attempts += 1;
       final startedAt = DateTime.now();
@@ -984,6 +1065,7 @@ class ZaloQrLoginService {
           rethrow;
         }
         if (request.cancelledForResume) {
+          errorStreak.reset();
           zaloLog(
             'Waiting confirm cancelled due to app resume, retrying immediately',
             name: _logName,
@@ -999,7 +1081,10 @@ class ZaloQrLoginService {
           name: _logName,
           data: {'attempt': attempts, 'type': error.type.name},
         );
-        if (_hasExceededTransientErrorGrace(expiresAt)) {
+        if (errorStreak.recordAndShouldExpire(
+          expiresAt,
+          _transientErrorGraceAfterExpiry,
+        )) {
           throw const ZaloQrExpiredException(
             'Mã QR đã hết hạn. Vui lòng tạo lại.',
           );
@@ -1011,6 +1096,7 @@ class ZaloQrLoginService {
         pollCoordinator.endRequest(request);
       }
 
+      errorStreak.reset();
       final errorCode = _asInt(response['error_code']);
       if (attempts == 1 || attempts % 5 == 0 || errorCode != 8) {
         zaloLog(
@@ -1049,12 +1135,6 @@ class ZaloQrLoginService {
       final url = confirmData?['url'];
       return url is String && url.isNotEmpty ? url : null;
     }
-  }
-
-  bool _hasExceededTransientErrorGrace(DateTime expiresAt) {
-    return DateTime.now().isAfter(
-      expiresAt.add(_transientErrorGraceAfterExpiry),
-    );
   }
 
   Future<void> _waitRemainingPollInterval(
@@ -1953,6 +2033,7 @@ class _PollCoordinator {
       if (_disposed || isOuterCancelled) {
         return;
       }
+      _resumeEpoch += 1;
       for (final request in _activeRequests.toList(growable: false)) {
         if (request.cancellableOnResume) {
           request.cancelledForResume = true;
@@ -1972,9 +2053,12 @@ class _PollCoordinator {
   final Set<Completer<void>> _retryDelayCompleters = {};
   VoidCallback? _onAppResumed;
   void Function(Object error)? _onOuterCancelled;
+  int _resumeEpoch = 0;
   bool _disposed = false;
 
   bool get isOuterCancelled => outerCancelToken?.isCancelled ?? false;
+
+  int get resumeEpoch => _resumeEpoch;
 
   void setOnAppResumed(VoidCallback? callback) {
     _onAppResumed = callback;
@@ -2046,5 +2130,40 @@ class _PollCoordinator {
     wakeRetryDelays();
     await _resumeSubscription?.cancel();
     _resumeSubscription = null;
+  }
+}
+
+/// Tracks a consecutive transient-error streak for a poll loop so prolonged
+/// offline grace is measured from the first error in the current streak rather
+/// than from the local QR expiry time (N1).
+class _TransientErrorStreak {
+  _TransientErrorStreak(this._pollCoordinator)
+    : _observedResumeEpoch = _pollCoordinator.resumeEpoch;
+
+  final _PollCoordinator _pollCoordinator;
+  int _observedResumeEpoch;
+  DateTime? _startedAt;
+
+  void _syncResumeEpoch() {
+    final current = _pollCoordinator.resumeEpoch;
+    if (current != _observedResumeEpoch) {
+      _observedResumeEpoch = current;
+      _startedAt = null;
+    }
+  }
+
+  void reset() {
+    _observedResumeEpoch = _pollCoordinator.resumeEpoch;
+    _startedAt = null;
+  }
+
+  bool recordAndShouldExpire(DateTime expiresAt, Duration grace) {
+    _syncResumeEpoch();
+    final now = DateTime.now();
+    final startedAt = _startedAt ??= now;
+    if (!now.isAfter(expiresAt)) {
+      return false;
+    }
+    return !now.isBefore(startedAt.add(grace));
   }
 }

@@ -488,7 +488,7 @@ void main() {
       await service
           .startLogin()
           .forEach(events.add)
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 20));
 
       expect(probeCancelled.isCompleted, isTrue);
       expect(adapter.generateCalls, 2);
@@ -1803,6 +1803,343 @@ void main() {
 
       expect(confirmCancelled.isCompleted, isTrue);
       expect(adapter.generateCalls, 2);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // R2 fix round 2 tests (N1, N2, N3)
+  // ---------------------------------------------------------------------------
+
+  test(
+    'R2-N1a. app suspended longer than expiry + grace, first request after resume hits connectionError, next confirm returns 0 -> success with 1 generate',
+    () async {
+      final firstScanStarted = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+      var postResumeScanCalls = 0;
+      var confirmCalls = 0;
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: firstScanStarted,
+            );
+          }
+          postResumeScanCalls += 1;
+          if (postResumeScanCalls == 1) {
+            throw DioException.connectionError(
+              requestOptions: options,
+              reason: 'ios network not ready on resume',
+            );
+          }
+          return _json(const {'error_code': 8});
+        },
+        onConfirm: (options, _, _) async {
+          confirmCalls += 1;
+          if (confirmCalls <= 2) {
+            throw DioException.connectionError(
+              requestOptions: options,
+              reason: 'ios network not ready on resume',
+            );
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(milliseconds: 50),
+        transientErrorGraceAfterExpiry: const Duration(milliseconds: 100),
+      );
+      final events = <ZaloQrLoginEvent>[];
+      final done = service
+          .startLogin(appResumed: resumeController.stream)
+          .forEach(events.add);
+
+      await firstScanStarted.future;
+      // Stay suspended longer than qrExpiresAfter (50ms) + grace (100ms).
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      resumeController.add(null);
+      await done.timeout(const Duration(seconds: 10));
+
+      expect(adapter.generateCalls, 1);
+      expect(confirmCalls, greaterThanOrEqualTo(3));
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R2-N1b. continuous connectionError lasting past grace after resume triggers expiry path (D4 probe then refresh)',
+    () async {
+      final firstScanStarted = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+      var qr1ConfirmCalls = 0;
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: firstScanStarted,
+            );
+          }
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            throw DioException.connectionError(
+              requestOptions: options,
+              reason: 'still offline after resume',
+            );
+          }
+          return _scanOk();
+        },
+        onConfirm: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            qr1ConfirmCalls += 1;
+            throw DioException.connectionError(
+              requestOptions: options,
+              reason: 'still offline during probe',
+            );
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(milliseconds: 50),
+        transientErrorGraceAfterExpiry: const Duration(milliseconds: 100),
+      );
+      final events = <ZaloQrLoginEvent>[];
+      final done = service
+          .startLogin(appResumed: resumeController.stream)
+          .forEach(events.add);
+
+      await firstScanStarted.future;
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      resumeController.add(null);
+      await done.timeout(const Duration(seconds: 10));
+
+      expect(qr1ConfirmCalls, greaterThanOrEqualTo(2));
+      expect(adapter.generateCalls, 2);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R2-N2a. D4 probe retries once on connectionError and succeeds with 1 generate when retry returns 0',
+    () async {
+      var qr1ConfirmCalls = 0;
+      final adapter = _ResumeTestAdapter(
+        onScan: (_, _, _) async => _json(const {'error_code': 8}),
+        onConfirm: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            qr1ConfirmCalls += 1;
+            if (qr1ConfirmCalls == 1) {
+              throw DioException.connectionError(
+                requestOptions: options,
+                reason: 'transient probe error',
+              );
+            }
+            return _confirmOk();
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: Duration.zero,
+      );
+      final events = <ZaloQrLoginEvent>[];
+      await service
+          .startLogin()
+          .forEach(events.add)
+          .timeout(const Duration(seconds: 6));
+
+      expect(qr1ConfirmCalls, 2);
+      expect(adapter.generateCalls, 1);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R2-N2b. D4 probe retries once on connectionError and refreshes QR if retry also fails transiently',
+    () async {
+      var qr1ConfirmCalls = 0;
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            return _json(const {'error_code': 8});
+          }
+          return _scanOk();
+        },
+        onConfirm: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            qr1ConfirmCalls += 1;
+            throw DioException.connectionError(
+              requestOptions: options,
+              reason: 'persistent transient probe error',
+            );
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: Duration.zero,
+      );
+      final events = <ZaloQrLoginEvent>[];
+      await service
+          .startLogin()
+          .forEach(events.add)
+          .timeout(const Duration(seconds: 6));
+
+      expect(qr1ConfirmCalls, 2);
+      expect(adapter.generateCalls, 2);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R2-N2c. D4 probe retries once on 5s timeout and succeeds with 1 generate when retry returns 0',
+    () async {
+      var qr1ConfirmCalls = 0;
+      final adapter = _ResumeTestAdapter(
+        onScan: (_, _, _) async => _json(const {'error_code': 8}),
+        onConfirm: (options, _, cancelFuture) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            qr1ConfirmCalls += 1;
+            if (qr1ConfirmCalls == 1) {
+              return _hangUntilCancelled(options, cancelFuture);
+            }
+            return _confirmOk();
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: Duration.zero,
+      );
+      final events = <ZaloQrLoginEvent>[];
+      await service
+          .startLogin()
+          .forEach(events.add)
+          .timeout(const Duration(seconds: 12));
+
+      expect(qr1ConfirmCalls, 2);
+      expect(adapter.generateCalls, 1);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R2-N2d. D4 probe non-transient HTTP 500 does not retry and refreshes QR immediately',
+    () async {
+      var qr1ConfirmCalls = 0;
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            return _json(const {'error_code': 8});
+          }
+          return _scanOk();
+        },
+        onConfirm: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            qr1ConfirmCalls += 1;
+            return _json(const {'error_code': 1}, status: 500);
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: Duration.zero,
+      );
+      final events = <ZaloQrLoginEvent>[];
+      await service
+          .startLogin()
+          .forEach(events.add)
+          .timeout(const Duration(seconds: 5));
+
+      expect(qr1ConfirmCalls, 1);
+      expect(adapter.generateCalls, 2);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R2-N3. parallel waiting-confirm with malformed data type stops only confirm loop with no unhandled errors while waiting-scan succeeds',
+    () async {
+      final firstScanStarted = Completer<void>();
+      final confirmAnswered = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+      final unhandledErrors = <Object>[];
+      final events = <ZaloQrLoginEvent>[];
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: firstScanStarted,
+            );
+          }
+          await confirmAnswered.future.timeout(const Duration(seconds: 2));
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          return _scanOk();
+        },
+        onConfirm: (_, index, _) async {
+          if (index == 1) {
+            confirmAnswered.complete();
+            return _json(const {'error_code': 0, 'data': 'not-a-map'});
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(client: _dio(adapter));
+      final done = Completer<void>();
+      runZonedGuarded(
+        () {
+          service
+              .startLogin(appResumed: resumeController.stream)
+              .listen(
+                events.add,
+                onError: (Object e, StackTrace st) {
+                  if (!done.isCompleted) done.completeError(e, st);
+                },
+                onDone: () {
+                  if (!done.isCompleted) done.complete();
+                },
+              );
+        },
+        (error, _) => unhandledErrors.add(error),
+      );
+
+      await firstScanStarted.future;
+      resumeController.add(null);
+      await done.future.timeout(const Duration(seconds: 5));
+
+      expect(unhandledErrors, isEmpty);
       expect(events.last.type, ZaloQrLoginEventType.success);
     },
   );
