@@ -35,11 +35,13 @@ ResponseBody _confirmOk({String? url}) => _json({
 
 class _RecordedRequest {
   _RecordedRequest({
+    required this.uri,
     required this.path,
     required this.form,
     required this.receiveTimeout,
   });
 
+  final Uri uri;
   final String path;
   final Map<String, String> form;
   final Duration? receiveTimeout;
@@ -81,6 +83,7 @@ class _ResumeTestAdapter implements HttpClientAdapter {
         : <String, String>{};
     requests.add(
       _RecordedRequest(
+        uri: options.uri,
         path: path,
         form: form,
         receiveTimeout: options.receiveTimeout,
@@ -237,10 +240,14 @@ void main() {
         (e) => e.type == ZaloQrLoginEventType.scanned,
       );
       expect(scanned.profile?.displayName, 'Tài khoản Zalo');
-      final checkSessionReq = adapter.requests.firstWhere(
-        (r) => r.path == '/account/checksession',
+      final checkSessionReqs = adapter.requests
+          .where((r) => r.path == '/account/checksession')
+          .toList();
+      expect(checkSessionReqs, hasLength(1));
+      expect(
+        checkSessionReqs.single.uri.toString(),
+        'https://id.zalo.me/account/checksession?probe=1',
       );
-      expect(checkSessionReq.path, '/account/checksession');
     },
   );
 
@@ -677,6 +684,7 @@ void main() {
     () async {
       final firstScanStarted = Completer<void>();
       final sawScanWaiting = Completer<void>();
+      final releaseThirdScan = Completer<void>();
       final resumeController = StreamController<void>.broadcast();
       addTearDown(resumeController.close);
       var serverResponses = 0;
@@ -696,7 +704,7 @@ void main() {
             }
             return _json(const {'error_code': 8});
           }
-          await Future<void>.delayed(const Duration(milliseconds: 20));
+          await releaseThirdScan.future;
           return _scanOk();
         },
         onConfirm: (options, _, cancelFuture) async {
@@ -719,9 +727,13 @@ void main() {
       expect(serverResponses, 0);
       resumeController.add(null);
       await sawScanWaiting.future.timeout(const Duration(seconds: 2));
-      await done.timeout(const Duration(seconds: 5));
+      // Give the microtask for waiting-scan #2 response to invoke the callback
+      // BEFORE releasing waiting-scan #3, proving error_code 8 itself fired it.
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(serverResponses, 1);
 
-      expect(serverResponses, greaterThanOrEqualTo(1));
+      releaseThirdScan.complete();
+      await done.timeout(const Duration(seconds: 5));
     },
   );
 
@@ -884,7 +896,7 @@ void main() {
 
       final service = ZaloQrLoginService(
         client: _dio(adapter),
-        qrExpiresAfter: const Duration(milliseconds: 120),
+        qrExpiresAfter: const Duration(milliseconds: 1200),
       );
       final events = <ZaloQrLoginEvent>[];
       final done = service
@@ -893,7 +905,7 @@ void main() {
 
       await firstScanStarted.future;
       resumeController.add(null);
-      await done.timeout(const Duration(seconds: 5));
+      await done.timeout(const Duration(seconds: 8));
 
       expect(confirmWaitingCalls, greaterThanOrEqualTo(2));
       expect(scanWaitingCalls, greaterThanOrEqualTo(2));
@@ -1076,12 +1088,14 @@ void main() {
   );
 
   test(
-    'D7 parallel waiting-confirm returning -14 runs D4 probe and refreshes QR',
+    'D7 parallel waiting-confirm returning -14 skips redundant D4 probe, does not fire onServerResponse, and refreshes QR',
     () async {
       final firstScanStarted = Completer<void>();
       final resumeController = StreamController<void>.broadcast();
       addTearDown(resumeController.close);
       var firstQrConfirmCalls = 0;
+      var serverResponses = 0;
+      int? serverResponsesOnRefresh;
 
       final adapter = _ResumeTestAdapter(
         onScan: (options, index, cancelFuture) async {
@@ -1114,14 +1128,680 @@ void main() {
       );
       final events = <ZaloQrLoginEvent>[];
       final done = service
-          .startLogin(appResumed: resumeController.stream)
-          .forEach(events.add);
+          .startLogin(
+            appResumed: resumeController.stream,
+            onServerResponse: () => serverResponses += 1,
+          )
+          .forEach((event) {
+            events.add(event);
+            if (event.type == ZaloQrLoginEventType.qrGenerated &&
+                event.qrCode == 'qr-code-r2') {
+              serverResponsesOnRefresh = serverResponses;
+            }
+          });
 
       await firstScanStarted.future;
       resumeController.add(null);
       await done.timeout(const Duration(seconds: 5));
 
-      expect(firstQrConfirmCalls, 2);
+      expect(firstQrConfirmCalls, 1);
+      expect(serverResponsesOnRefresh, 0);
+      expect(adapter.generateCalls, 2);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // R1 fix round 1 tests (items 1-4, 6-9)
+  // ---------------------------------------------------------------------------
+
+  test(
+    'R1-1a. waiting-scan HTTP 500 surfaces ZaloLoginException on stream with no unhandled zone errors',
+    () async {
+      final unhandledErrors = <Object>[];
+      final adapter = _ResumeTestAdapter(
+        onScan: (_, _, _) async => _json(const {'error_code': 1}, status: 500),
+      );
+      final service = ZaloQrLoginService(client: _dio(adapter));
+
+      Object? streamError;
+      final done = Completer<void>();
+      runZonedGuarded(
+        () {
+          service.startLogin().listen(
+            (_) {},
+            onError: (Object error) {
+              streamError = error;
+              if (!done.isCompleted) done.complete();
+            },
+            onDone: () {
+              if (!done.isCompleted) done.complete();
+            },
+          );
+        },
+        (error, _) => unhandledErrors.add(error),
+      );
+
+      await done.future.timeout(const Duration(seconds: 5));
+      expect(streamError, isA<ZaloLoginException>());
+      expect(unhandledErrors, isEmpty);
+    },
+  );
+
+  test(
+    'R1-1b. parallel waiting-confirm HTTP 500 stops only confirm loop with no unhandled errors while waiting-scan succeeds',
+    () async {
+      final firstScanStarted = Completer<void>();
+      final confirmFailed = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+      final unhandledErrors = <Object>[];
+      final events = <ZaloQrLoginEvent>[];
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: firstScanStarted,
+            );
+          }
+          await confirmFailed.future.timeout(const Duration(seconds: 2));
+          return _scanOk();
+        },
+        onConfirm: (_, index, _) async {
+          if (index == 1) {
+            confirmFailed.complete();
+            return _json(const {'error_code': 1}, status: 500);
+          }
+          return _confirmOk();
+        },
+      );
+      final service = ZaloQrLoginService(client: _dio(adapter));
+
+      final done = Completer<void>();
+      runZonedGuarded(
+        () {
+          service
+              .startLogin(appResumed: resumeController.stream)
+              .listen(
+                events.add,
+                onError: (Object e, StackTrace st) {
+                  if (!done.isCompleted) done.completeError(e, st);
+                },
+                onDone: () {
+                  if (!done.isCompleted) done.complete();
+                },
+              );
+        },
+        (error, _) => unhandledErrors.add(error),
+      );
+
+      await firstScanStarted.future;
+      resumeController.add(null);
+      await done.future.timeout(const Duration(seconds: 5));
+
+      expect(unhandledErrors, isEmpty);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R1-1c. waiting-scan malformed JSON surfaces FormatException on stream with no unhandled errors',
+    () async {
+      final unhandledErrors = <Object>[];
+      final adapter = _ResumeTestAdapter(
+        onScan: (_, _, _) async => ResponseBody.fromString(
+          '<html>not json</html>',
+          200,
+          headers: {
+            Headers.contentTypeHeader: ['text/html'],
+          },
+        ),
+      );
+      final service = ZaloQrLoginService(client: _dio(adapter));
+
+      Object? streamError;
+      final done = Completer<void>();
+      runZonedGuarded(
+        () {
+          service.startLogin().listen(
+            (_) {},
+            onError: (Object error) {
+              streamError = error;
+              if (!done.isCompleted) done.complete();
+            },
+            onDone: () {
+              if (!done.isCompleted) done.complete();
+            },
+          );
+        },
+        (error, _) => unhandledErrors.add(error),
+      );
+
+      await done.future.timeout(const Duration(seconds: 5));
+      expect(streamError, isA<FormatException>());
+      expect(unhandledErrors, isEmpty);
+    },
+  );
+
+  test(
+    'R1-2. cancelling login during retry sleep closes stream immediately and cancels appResumed subscription',
+    () async {
+      final scanHitError = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+      final cancelToken = CancelToken();
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, _, _) async {
+          if (!scanHitError.isCompleted) scanHitError.complete();
+          throw DioException.connectionError(
+            requestOptions: options,
+            reason: 'network down',
+          );
+        },
+      );
+      final service = ZaloQrLoginService(client: _dio(adapter));
+
+      final done = service
+          .startLogin(
+            cancelToken: cancelToken,
+            appResumed: resumeController.stream,
+          )
+          .drain<void>();
+
+      await scanHitError.future.timeout(const Duration(seconds: 2));
+      expect(resumeController.hasListener, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      cancelToken.cancel('user_left');
+
+      await expectLater(
+        done.timeout(const Duration(seconds: 2)),
+        throwsA(
+          isA<DioException>().having(
+            (e) => e.type,
+            'type',
+            DioExceptionType.cancel,
+          ),
+        ),
+      );
+      expect(resumeController.hasListener, isFalse);
+    },
+  );
+
+  test(
+    'R1-3. parallel waiting-confirm TimeoutException before any server 8 after expiry retries instead of expiring',
+    () async {
+      final firstScanStarted = Completer<void>();
+      final secondScanRelease = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: firstScanStarted,
+            );
+          }
+          await secondScanRelease.future;
+          return _json(const {'error_code': 8});
+        },
+        onConfirm: (options, index, cancelFuture) async {
+          if (index == 1) {
+            // Hang past 5s timeout while waiting-scan has NOT received any 8.
+            return _hangUntilCancelled(options, cancelFuture);
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(milliseconds: 50),
+        transientErrorGraceAfterExpiry: const Duration(seconds: 20),
+      );
+      final events = <ZaloQrLoginEvent>[];
+      final done = service
+          .startLogin(appResumed: resumeController.stream)
+          .forEach(events.add);
+
+      await firstScanStarted.future;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      resumeController.add(null);
+
+      // Wait until the first parallel confirm call timed out (5s) and retried
+      // after _pollRetryDelay (2s); waiting-scan has NOT received any 8 yet.
+      await done.timeout(const Duration(seconds: 10));
+      if (!secondScanRelease.isCompleted) {
+        secondScanRelease.complete();
+      }
+
+      expect(adapter.generateCalls, 1);
+      expect(adapter.waitingConfirmCalls, greaterThanOrEqualTo(2));
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R1-4a. prolonged connectionError past expiresAt + grace period in waiting-scan runs D4 probe then refreshes QR',
+    () async {
+      var qr1ConfirmProbed = false;
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            throw DioException.connectionError(
+              requestOptions: options,
+              reason: 'prolonged offline',
+            );
+          }
+          return _scanOk();
+        },
+        onConfirm: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            qr1ConfirmProbed = true;
+            return _json(const {'error_code': 8});
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(milliseconds: 30),
+        transientErrorGraceAfterExpiry: const Duration(milliseconds: 50),
+      );
+      final events = <ZaloQrLoginEvent>[];
+      await service
+          .startLogin()
+          .forEach(events.add)
+          .timeout(const Duration(seconds: 5));
+
+      expect(qr1ConfirmProbed, isTrue);
+      expect(adapter.generateCalls, 2);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R1-4b. prolonged connectionError past expiresAt + grace period in waiting-confirm throws ZaloQrExpiredException',
+    () async {
+      final adapter = _ResumeTestAdapter(
+        onScan: (_, _, _) async => _scanOk(),
+        onConfirm: (options, _, _) async {
+          throw DioException.connectionError(
+            requestOptions: options,
+            reason: 'prolonged offline during confirm',
+          );
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(milliseconds: 30),
+        transientErrorGraceAfterExpiry: const Duration(milliseconds: 50),
+      );
+
+      await expectLater(
+        service.startLogin().drain<void>().timeout(const Duration(seconds: 5)),
+        throwsA(isA<ZaloQrExpiredException>()),
+      );
+      expect(adapter.generateCalls, 1);
+    },
+  );
+
+  test(
+    'R1-6. immediate error_code 8 responses keep at most 4 requests per loop in 3 seconds',
+    () async {
+      final firstScanStarted = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+      final cancelToken = CancelToken();
+      var scan8Calls = 0;
+      var confirm8Calls = 0;
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: firstScanStarted,
+            );
+          }
+          scan8Calls += 1;
+          return _json(const {'error_code': 8});
+        },
+        onConfirm: (_, _, _) async {
+          confirm8Calls += 1;
+          return _json(const {'error_code': 8});
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(seconds: 100),
+      );
+      final done = service
+          .startLogin(
+            cancelToken: cancelToken,
+            appResumed: resumeController.stream,
+          )
+          .drain<void>();
+
+      await firstScanStarted.future;
+      resumeController.add(null);
+      await Future<void>.delayed(const Duration(seconds: 3));
+      cancelToken.cancel('test_done');
+
+      await expectLater(
+        done.timeout(const Duration(seconds: 2)),
+        throwsA(isA<DioException>()),
+      );
+      expect(scan8Calls, lessThanOrEqualTo(4));
+      expect(confirm8Calls, lessThanOrEqualTo(4));
+    },
+  );
+
+  test(
+    'R1-7a. D4 probe HTTP 500 is treated as notConfirmed and refreshes QR',
+    () async {
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            return _json(const {'error_code': 8});
+          }
+          return _scanOk();
+        },
+        onConfirm: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            return _json(const {'error_code': 1}, status: 500);
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: Duration.zero,
+      );
+      final events = <ZaloQrLoginEvent>[];
+      await service
+          .startLogin()
+          .forEach(events.add)
+          .timeout(const Duration(seconds: 5));
+
+      expect(adapter.generateCalls, 2);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R1-7b. D4 probe malformed JSON is treated as notConfirmed and refreshes QR',
+    () async {
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            return _json(const {'error_code': 8});
+          }
+          return _scanOk();
+        },
+        onConfirm: (options, _, _) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            return ResponseBody.fromString('not-json', 200);
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: Duration.zero,
+      );
+      final events = <ZaloQrLoginEvent>[];
+      await service
+          .startLogin()
+          .forEach(events.add)
+          .timeout(const Duration(seconds: 5));
+
+      expect(adapter.generateCalls, 2);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R1-8. parallel waiting-confirm unexpected error -1 does NOT invoke onServerResponse',
+    () async {
+      final firstScanStarted = Completer<void>();
+      final confirmReturnedMinusOne = Completer<void>();
+      final releaseScan = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+      var serverResponses = 0;
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: firstScanStarted,
+            );
+          }
+          await releaseScan.future;
+          return _scanOk();
+        },
+        onConfirm: (_, index, _) async {
+          if (index == 1) {
+            if (!confirmReturnedMinusOne.isCompleted) {
+              confirmReturnedMinusOne.complete();
+            }
+            return _json(const {'error_code': -1});
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(seconds: 100),
+      );
+      final done = service
+          .startLogin(
+            appResumed: resumeController.stream,
+            onServerResponse: () => serverResponses += 1,
+          )
+          .drain<void>();
+
+      await firstScanStarted.future;
+      resumeController.add(null);
+      await confirmReturnedMinusOne.future.timeout(const Duration(seconds: 2));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(serverResponses, 0);
+
+      releaseScan.complete();
+      await done.timeout(const Duration(seconds: 5));
+    },
+  );
+
+  test(
+    'R1-9a. appResumed after status 4 rotation sends original generated.code on parallel waiting-confirm',
+    () async {
+      final secondScanStarted = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _json({
+              'error_code': 0,
+              'data': {
+                'status': 4,
+                'code': 'qr-code-rot',
+                'token': 'tok-rot',
+                'image':
+                    'data:image/png;base64,${base64Encode(<int>[9, 9])}',
+              },
+            });
+          }
+          if (index == 2) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: secondScanStarted,
+            );
+          }
+          return _hangUntilCancelled(options, cancelFuture);
+        },
+        onConfirm: (_, _, _) async => _confirmOk(),
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(seconds: 100),
+      );
+      final events = <ZaloQrLoginEvent>[];
+      final done = service
+          .startLogin(appResumed: resumeController.stream)
+          .forEach(events.add);
+
+      await secondScanStarted.future.timeout(const Duration(seconds: 2));
+      resumeController.add(null);
+      await done.timeout(const Duration(seconds: 5));
+
+      final confirmReq = adapter.requests.firstWhere(
+        (r) => r.path == '/account/authen/qr/waiting-confirm',
+      );
+      expect(confirmReq.form['code'], 'qr-code-1');
+      final lastScanReq = adapter.requests.lastWhere(
+        (r) => r.path == '/account/authen/qr/waiting-scan',
+      );
+      expect(lastScanReq.form['code'], 'qr-code-rot');
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R1-9b. scanExpiryTimer refreshes QR after 5s when parallel confirm started before expiry hangs and scan gets 8 after expiry',
+    () async {
+      final firstScanStarted = Completer<void>();
+      final confirmStarted = Completer<void>();
+      final confirmCancelled = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: firstScanStarted,
+            );
+          }
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            await Future<void>.delayed(const Duration(milliseconds: 120));
+            return _json(const {'error_code': 8});
+          }
+          return _scanOk();
+        },
+        onConfirm: (options, _, cancelFuture) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: confirmStarted,
+              cancelled: confirmCancelled,
+            );
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(milliseconds: 80),
+      );
+      final events = <ZaloQrLoginEvent>[];
+      final done = service
+          .startLogin(appResumed: resumeController.stream)
+          .forEach(events.add);
+
+      await firstScanStarted.future;
+      resumeController.add(null);
+      await confirmStarted.future.timeout(const Duration(seconds: 2));
+      await done.timeout(const Duration(seconds: 10));
+
+      expect(confirmCancelled.isCompleted, isTrue);
+      expect(adapter.generateCalls, 2);
+      expect(events.last.type, ZaloQrLoginEventType.success);
+    },
+  );
+
+  test(
+    'R1-9c. parallel confirm 5s TimeoutException after scanExpired refreshes QR',
+    () async {
+      final firstScanStarted = Completer<void>();
+      final confirmCancelled = Completer<void>();
+      final resumeController = StreamController<void>.broadcast();
+      addTearDown(resumeController.close);
+
+      final adapter = _ResumeTestAdapter(
+        onScan: (options, index, cancelFuture) async {
+          if (index == 1) {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              started: firstScanStarted,
+            );
+          }
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            return _json(const {'error_code': 8});
+          }
+          return _scanOk();
+        },
+        onConfirm: (options, _, cancelFuture) async {
+          final form = Map<String, String>.from(options.data as Map);
+          if (form['code'] == 'qr-code-1') {
+            return _hangUntilCancelled(
+              options,
+              cancelFuture,
+              cancelled: confirmCancelled,
+            );
+          }
+          return _confirmOk();
+        },
+      );
+
+      final service = ZaloQrLoginService(
+        client: _dio(adapter),
+        qrExpiresAfter: const Duration(milliseconds: 50),
+      );
+      final events = <ZaloQrLoginEvent>[];
+      final done = service
+          .startLogin(appResumed: resumeController.stream)
+          .forEach(events.add);
+
+      await firstScanStarted.future;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      resumeController.add(null);
+      await done.timeout(const Duration(seconds: 10));
+
+      expect(confirmCancelled.isCompleted, isTrue);
       expect(adapter.generateCalls, 2);
       expect(events.last.type, ZaloQrLoginEventType.success);
     },
