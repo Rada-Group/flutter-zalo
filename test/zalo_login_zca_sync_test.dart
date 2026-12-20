@@ -44,6 +44,7 @@ class _QrAdapter implements HttpClientAdapter {
     List<FutureOr<ResponseBody> Function()>? confirm,
     this.onScan,
     this.onConfirm,
+    this.onConfirmWithCode,
   }) : scanScript = scan ?? [],
        confirmScript = confirm ?? [];
 
@@ -51,6 +52,7 @@ class _QrAdapter implements HttpClientAdapter {
   final List<FutureOr<ResponseBody> Function()> confirmScript;
   final FutureOr<ResponseBody> Function(String code)? onScan;
   final FutureOr<ResponseBody> Function()? onConfirm;
+  final FutureOr<ResponseBody> Function(String code)? onConfirmWithCode;
   final List<_Recorded> requests = [];
   final List<String> checkSessionUrls = [];
   int _generateCount = 0;
@@ -107,6 +109,9 @@ class _QrAdapter implements HttpClientAdapter {
         }
         throw StateError('Unexpected waiting-scan call');
       case '/account/authen/qr/waiting-confirm':
+        if (onConfirmWithCode != null) {
+          return await onConfirmWithCode!(form['code'] ?? '');
+        }
         if (confirmScript.isNotEmpty) {
           return await confirmScript.removeAt(0)();
         }
@@ -326,7 +331,12 @@ void main() {
             }
             return _scanOk();
           },
-          confirm: [_confirmOk],
+          onConfirmWithCode: (code) {
+            if (code == 'qr-code-1') {
+              return _json(const {'error_code': 8});
+            }
+            return _confirmOk();
+          },
         );
         final events = <ZaloQrLoginEvent>[];
         await _service(
@@ -351,7 +361,13 @@ void main() {
           'qr-code-r1',
         );
         expect(
-          adapter.to('/account/authen/qr/waiting-confirm').single.form['code'],
+          adapter
+              .to('/account/authen/qr/waiting-confirm')
+              .map((r) => r.form['code']),
+          ['qr-code-1', 'qr-code-r1'],
+        );
+        expect(
+          adapter.to('/account/authen/qr/waiting-confirm').last.form['code'],
           'qr-code-r1',
         );
         expect(events.last.type, ZaloQrLoginEventType.success);
@@ -365,6 +381,12 @@ void main() {
           onScan: (_) async {
             await Future<void>.delayed(const Duration(milliseconds: 20));
             return _json(const {'error_code': 8});
+          },
+          onConfirmWithCode: (code) {
+            if (code == 'qr-code-1' || code == 'qr-code-r1') {
+              return _json(const {'error_code': 8});
+            }
+            throw StateError('Unexpected waiting-confirm for $code');
           },
         );
         await expectLater(
@@ -422,7 +444,12 @@ void main() {
             }
             return _scanOk();
           },
-          confirm: [_confirmOk],
+          onConfirmWithCode: (code) {
+            if (code == 'qr-code-1') {
+              return _json(const {'error_code': 8});
+            }
+            return _confirmOk();
+          },
         );
         final events = <ZaloQrLoginEvent>[];
         await _service(
@@ -439,7 +466,13 @@ void main() {
           ['qr-code-1', 'qr-code-r1', 'qr-code-rot'],
         );
         expect(
-          adapter.to('/account/authen/qr/waiting-confirm').single.form['code'],
+          adapter
+              .to('/account/authen/qr/waiting-confirm')
+              .map((r) => r.form['code']),
+          ['qr-code-1', 'qr-code-r1'],
+        );
+        expect(
+          adapter.to('/account/authen/qr/waiting-confirm').last.form['code'],
           'qr-code-r1',
         );
         expect(events.last.type, ZaloQrLoginEventType.success);
@@ -466,6 +499,12 @@ void main() {
           }
           await Future<void>.delayed(const Duration(milliseconds: 20));
           return _json(const {'error_code': 8});
+        },
+        onConfirmWithCode: (code) {
+          if (code == 'qr-code-1' || code == 'qr-code-r1') {
+            return _json(const {'error_code': 8});
+          }
+          throw StateError('Unexpected waiting-confirm for $code');
         },
       );
       await expectLater(
