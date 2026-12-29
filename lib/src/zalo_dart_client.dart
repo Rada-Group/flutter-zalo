@@ -419,11 +419,17 @@ class ZaloDartClient {
     return waiter.future.timeout(timeout);
   }
 
+  /// Sends a text message, optionally quoting [quote].
+  ///
+  /// [mentions] tag members of a group. Positions and lengths count UTF-16
+  /// code units of the trimmed [content]. They are ignored in 1-1 chats, and
+  /// an entry without a uid or outside the text is dropped.
   Future<ZaloSendResult> sendMessage({
     required String content,
     required String threadId,
     required ZaloThreadType threadType,
     ZaloQuote? quote,
+    List<ZaloMention> mentions = const <ZaloMention>[],
   }) async {
     final trimmedContent = content.trim();
     if (trimmedContent.isEmpty) {
@@ -444,6 +450,9 @@ class ZaloDartClient {
     }
 
     final isGroup = threadType == ZaloThreadType.group;
+    final mentionInfo = isGroup
+        ? _mentionInfoPayload(mentions, trimmedContent.length)
+        : null;
     final params = <String, dynamic>{
       'message': trimmedContent,
       'clientId': DateTime.now().millisecondsSinceEpoch,
@@ -451,6 +460,7 @@ class ZaloDartClient {
       if (isGroup) 'grid': threadId.trim() else 'toid': threadId.trim(),
       if (isGroup) 'visibility': 0,
       if (!isGroup) 'imei': _credentials.imei,
+      'mentionInfo': ?mentionInfo,
     };
 
     if (quote != null) {
@@ -470,7 +480,11 @@ class ZaloDartClient {
     final baseUrl = _serviceEndpoint(isGroup ? 'group' : 'chat');
     final path = quote != null
         ? (isGroup ? '/api/group/quote' : '/api/message/quote')
-        : (isGroup ? '/api/group/sendmsg' : '/api/message/sms');
+        : (isGroup
+              ? (mentionInfo != null
+                    ? '/api/group/mention'
+                    : '/api/group/sendmsg')
+              : '/api/message/sms');
 
     final response = await _post(
       _makeUrl('$baseUrl$path', params: {'nretry': 0}),
@@ -2040,6 +2054,24 @@ int _clientMessageType(String msgType) {
     default:
       return 1;
   }
+}
+
+/// JSON string Zalo expects in `mentionInfo`, or null when nothing is valid.
+String? _mentionInfoPayload(List<ZaloMention> mentions, int contentLength) {
+  final valid = [
+    for (final mention in mentions)
+      if (mention.uid.isNotEmpty &&
+          mention.position >= 0 &&
+          mention.length > 0 &&
+          mention.position + mention.length <= contentLength)
+        {
+          'pos': mention.position,
+          'uid': mention.uid,
+          'len': mention.length,
+          'type': mention.type,
+        },
+  ];
+  return valid.isEmpty ? null : jsonEncode(valid);
 }
 
 String? _quoteAttachPayload(ZaloQuote quote) {
